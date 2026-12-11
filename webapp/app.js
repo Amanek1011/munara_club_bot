@@ -261,8 +261,8 @@ async function renderList() {
     <div class="sort-bar">
       <span>Сортировка:</span>
       <div class="segmented">
-        <button data-sort="name" class="${state.sort === "name" ? "active" : ""}">А–Я</button>
-        <button data-sort="status" class="${state.sort === "status" ? "active" : ""}">Сначала должники</button>
+        ${[["name", "А–Я"], ["group", "По группам"], ["status", "Должники"]].map(([key, label]) =>
+          `<button data-sort="${key}" class="${state.sort === key ? "active" : ""}">${label}</button>`).join("")}
       </div>
     </div>
     <div id="rows"></div>
@@ -313,32 +313,59 @@ function drawSummary() {
   });
 }
 
+const byName = (a, b) => a.full_name.localeCompare(b.full_name, "ru", { sensitivity: "base" });
+const byStatus = (a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status]
+  || (a.status === "overdue" ? a.days_left - b.days_left : 0)
+  || byName(a, b);
+
+function rowHtml(a, num, showGroup) {
+  return `
+      <button class="row" data-id="${a.id}">
+        <span class="num">${num}</span>
+        <span class="dot ${a.status}"></span>
+        <span class="row-main">
+          <div class="row-name">${esc(a.full_name)}</div>
+          <div class="row-sub ${a.status}">${statusText(a)}</div>
+          ${showGroup ? `<div class="row-group">👥 ${a.group_name ? esc(a.group_name) : "Без группы"}</div>` : ""}
+        </span>
+        <span class="chev">›</span>
+      </button>`;
+}
+
+// Разбивает список на блоки по группам: группы по алфавиту, «Без группы» в конце
+function splitByGroup(list) {
+  const blocks = new Map();
+  for (const a of list) {
+    const key = a.group_id ?? "none";
+    if (!blocks.has(key)) blocks.set(key, { name: a.group_name || "Без группы", items: [] });
+    blocks.get(key).items.push(a);
+  }
+  return [...blocks.entries()]
+    .sort(([ka, a], [kb, b]) => (ka === "none") - (kb === "none") || a.name.localeCompare(b.name, "ru"))
+    .map(([, block]) => block);
+}
+
 function drawRows() {
   const q = state.search.trim().toLowerCase();
-  const showGroup = state.group === "all" && groups().length > 0;
-  const byName = (a, b) => a.full_name.localeCompare(b.full_name, "ru", { sensitivity: "base" });
-  const byStatus = (a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status]
-    || (a.status === "overdue" ? a.days_left - b.days_left : 0)
-    || byName(a, b);
   const visible = athletesInGroup()
     .filter((a) => state.filter === "all" || a.status === state.filter)
     .filter((a) => !q || a.full_name.toLowerCase().includes(q))
     .sort(state.sort === "status" ? byStatus : byName);
 
   const rows = document.getElementById("rows");
-  // Номер — позиция в текущем списке (с учётом группы, фильтра и сортировки)
-  rows.innerHTML = visible.length ? `<div class="list">${visible.map((a, i) => `
-      <button class="row" data-id="${a.id}">
-        <span class="num">${i + 1}</span>
-        <span class="dot ${a.status}"></span>
-        <span class="row-main">
-          <div class="row-name">${esc(a.full_name)}</div>
-          <div class="row-sub"><span class="${a.status}">${statusText(a)}</span>${
-            showGroup && a.group_name ? ` · ${esc(a.group_name)}` : ""}</div>
-        </span>
-        <span class="chev">›</span>
-      </button>`).join("")}</div>`
-    : `<div class="empty">${state.list.athletes.length ? "Никого не найдено" : "Список пуст — добавьте первого спортсмена"}</div>`;
+  if (!visible.length) {
+    rows.innerHTML = `<div class="empty">${state.list.athletes.length
+      ? "Никого не найдено" : "Список пуст — добавьте первого спортсмена"}</div>`;
+  } else if (state.sort === "group") {
+    // Заголовок с названием группы, нумерация внутри каждой группы своя
+    rows.innerHTML = splitByGroup(visible).map((block) => `
+      <div class="group-title">${esc(block.name)} <span>${block.items.length}</span></div>
+      <div class="list">${block.items.map((a, i) => rowHtml(a, i + 1, false)).join("")}</div>`).join("");
+  } else {
+    // Номер — позиция в текущем списке (с учётом группы, фильтра и сортировки)
+    const showGroup = groups().length > 0;
+    rows.innerHTML = `<div class="list">${visible.map((a, i) => rowHtml(a, i + 1, showGroup)).join("")}</div>`;
+  }
 
   rows.querySelectorAll(".row").forEach((el) => {
     el.onclick = () => go("detail", { id: Number(el.dataset.id) });
