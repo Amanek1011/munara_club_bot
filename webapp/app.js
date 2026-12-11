@@ -17,6 +17,7 @@ const state = {
   list: null,         // ответ /api/athletes
   filter: "all",      // фильтр по статусу
   group: loadPref("group", "all"),  // "all" | "none" | id группы
+  sort: loadPref("sort", "name"),   // "name" — по алфавиту, "status" — сначала должники
   search: "",
   listScroll: 0,
 };
@@ -257,9 +258,25 @@ async function renderList() {
     <div class="summary" id="summary"></div>
     ${month_income ? `<div class="income">Получено в этом месяце: <b>${fmtMoney(month_income)}</b></div>` : ""}
     <input class="search" type="search" placeholder="Поиск по имени" value="${esc(state.search)}">
+    <div class="sort-bar">
+      <span>Сортировка:</span>
+      <div class="segmented">
+        <button data-sort="name" class="${state.sort === "name" ? "active" : ""}">А–Я</button>
+        <button data-sort="status" class="${state.sort === "status" ? "active" : ""}">Сначала должники</button>
+      </div>
+    </div>
     <div id="rows"></div>
     <button class="btn fab" data-action="add">＋ Добавить спортсмена</button>
   `;
+
+  app.querySelectorAll("[data-sort]").forEach((el) => {
+    el.onclick = () => {
+      state.sort = el.dataset.sort;
+      savePref("sort", state.sort);
+      app.querySelectorAll("[data-sort]").forEach((b) => b.classList.toggle("active", b === el));
+      drawRows();
+    };
+  });
 
   app.querySelectorAll("[data-group]").forEach((el) => {
     el.onclick = () => {
@@ -299,16 +316,20 @@ function drawSummary() {
 function drawRows() {
   const q = state.search.trim().toLowerCase();
   const showGroup = state.group === "all" && groups().length > 0;
+  const byName = (a, b) => a.full_name.localeCompare(b.full_name, "ru", { sensitivity: "base" });
+  const byStatus = (a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status]
+    || (a.status === "overdue" ? a.days_left - b.days_left : 0)
+    || byName(a, b);
   const visible = athletesInGroup()
     .filter((a) => state.filter === "all" || a.status === state.filter)
     .filter((a) => !q || a.full_name.toLowerCase().includes(q))
-    .sort((a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status]
-      || (a.status === "overdue" ? a.days_left - b.days_left : 0)
-      || a.full_name.localeCompare(b.full_name, "ru"));
+    .sort(state.sort === "status" ? byStatus : byName);
 
   const rows = document.getElementById("rows");
-  rows.innerHTML = visible.length ? `<div class="list">${visible.map((a) => `
+  // Номер — позиция в текущем списке (с учётом группы, фильтра и сортировки)
+  rows.innerHTML = visible.length ? `<div class="list">${visible.map((a, i) => `
       <button class="row" data-id="${a.id}">
+        <span class="num">${i + 1}</span>
         <span class="dot ${a.status}"></span>
         <span class="row-main">
           <div class="row-name">${esc(a.full_name)}</div>
