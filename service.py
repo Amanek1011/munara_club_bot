@@ -92,6 +92,37 @@ def clean_paid_on(value) -> date:
     return d
 
 
+def clean_period_start(value) -> date:
+    """Начало оплаченного месяца: можно и наперёд (предоплата), но не дальше года."""
+    d = parse_date(value, "дату начала периода")
+    if d < date(2000, 1, 1) or d > add_months(today(), 12):
+        raise ValidationError("Дата начала периода вне допустимого диапазона")
+    return d
+
+
+MAX_GROUP_LEN = 50
+
+
+def clean_group_name(value) -> str:
+    if not isinstance(value, str):
+        raise ValidationError("Введите название группы")
+    name = " ".join(value.split())
+    if not name:
+        raise ValidationError("Введите название группы")
+    if len(name) > MAX_GROUP_LEN:
+        raise ValidationError(f"Название длиннее {MAX_GROUP_LEN} символов")
+    return name
+
+
+def clean_group_id(value) -> int | None:
+    if value in (None, ""):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise ValidationError("Некорректная группа")
+
+
 def clean_amount(value) -> Decimal | None:
     if value in (None, ""):
         return None
@@ -114,12 +145,14 @@ def build_reminder_text(athletes, on: date) -> str | None:
     overdue, soon, never = [], [], []
     for a in athletes:
         st = payment_status(a["last_payment"], on)
+        group = a.get("group_name")  # есть и у asyncpg.Record, и у dict
+        name = f"{a['full_name']} ({group})" if group else a["full_name"]
         if st.code == "overdue":
-            overdue.append((a["full_name"], -st.days_left))
+            overdue.append((name, -st.days_left))
         elif st.code == "soon":
-            soon.append((a["full_name"], st.days_left))
+            soon.append((name, st.days_left))
         elif st.code == "none":
-            never.append(a["full_name"])
+            never.append(name)
 
     if not (overdue or soon or never):
         return None

@@ -89,17 +89,31 @@ def _amount(a: Decimal | None) -> float | None:
     return float(a) if a is not None else None
 
 
+def _next_period_start(last_payment: date | None, on: date) -> date:
+    """С какого дня начнётся период при нажатии «Оплатил»."""
+    return service.add_months(last_payment, service.PAID_MONTHS) if last_payment else on
+
+
 def _athlete_json(row, on: date) -> dict:
     st = service.payment_status(row["last_payment"], on)
+    next_start = _next_period_start(row["last_payment"], on)
     return {
         "id": row["id"],
         "full_name": row["full_name"],
         "birth_date": _iso(row["birth_date"]),
+        "group_id": row["group_id"],
+        "group_name": row["group_name"],
         "last_payment": _iso(row["last_payment"]),
         "paid_until": _iso(st.paid_until),
         "days_left": st.days_left,
         "status": st.code,
+        # «Оплатил» продлит оплату до этой даты
+        "renew_until": _iso(service.add_months(next_start, service.PAID_MONTHS)),
     }
+
+
+def _group_json(row) -> dict:
+    return {"id": row["id"], "name": row["name"], "athletes": row["athletes"]}
 
 
 async def _json_body(request: web.Request) -> dict:
@@ -119,6 +133,13 @@ def _int_param(request: web.Request, name: str) -> int:
         raise ApiError(400, "Некорректный id")
 
 
+async def _clean_group(db: Database, value) -> int | None:
+    group_id = service.clean_group_id(value)
+    if group_id is not None and not await db.group_exists(group_id):
+        raise ApiError(400, "Группа не найдена — обновите приложение")
+    return group_id
+
+
 # ---------- обработчики ----------
 async def index(request: web.Request) -> web.FileResponse:
     return web.FileResponse(WEBAPP_DIR / "index.html")
@@ -128,18 +149,13 @@ async def list_athletes(request: web.Request) -> web.Response:
     db = request.app[DB_KEY]
     on = service.today()
     athletes = [_athlete_json(r, on) for r in await db.list_athletes()]
-
-    counts = {"overdue": 0, "soon": 0, "ok": 0, "none": 0}
-    for a in athletes:
-        counts[a["status"]] += 1
-
-    first_day = on.replace(day=1)
-    income = await db.month_income(first_day, on)
+    groups = [_group_json(g) for g in await db.list_groups()]
+    income = await db.month_income(on.replace(day=1), on)
     return web.json_response({
         "today": on.isoformat(),
         "currency": config.currency,
-        "counts": counts,
         "month_income": _amount(income),
+        "groups": groups,
         "athletes": athletes,
     })
 
@@ -150,11 +166,19 @@ async def get_athlete(request: web.Request) -> web.Response:
     row = await db.get_athlete(athlete_id)
     if row is None:
         raise ApiError(404, "Спортсмен не найден")
-    payments = await db.list_payments(athlete_id)
-    data = _athlete_json(row, service.today())
+    on = service.today()
+    data = _athlete_json(row, on)
+    data["next_period_start"] = _iso(_next_period_start(row["last_payment"], on))
+    data["last_amount"] = _amount(await db.last_amount(athlete_id))
     data["payments"] = [
-        {"id": p["id"], "paid_on": _iso(p["paid_on"]), "amount": _amount(p["amount"])}
-        for p in payments
+        {
+            "id": p["id"],
+            "paid_on": _iso(p["paid_on"]),
+            "period_start": _iso(p["period_start"]),
+            "period_end": _iso(service.add_months(p["period_start"], service.PAID_MONTHS)),
+            "amount": _amount(p["amount"]),
+        }
+        for p in await db.list_payments(athlete_id)
     ]
     return web.json_response(data)
 
@@ -164,10 +188,11 @@ async def create_athlete(request: web.Request) -> web.Response:
     body = await _json_body(request)
     name = service.clean_name(body.get("full_name"))
     birth = service.clean_birth_date(body.get("birth_date"))
+    group_id = await _clean_group(db, body.get("group_id"))
     paid_on = service.clean_paid_on(body["paid_on"]) if body.get("paid_on") else None
     amount = service.clean_amount(body.get("amount")) if paid_on else None
 
-    athlete_id = await db.add_athlete(name, birth, paid_on, amount)
+    athlete_id = await db.add_athlete(name, birth, group_id, paid_on, amount)
     log.info("Пользователь %s добавил спортсмена %s (%s)", request["user"].id, athlete_id, name)
     return web.json_response({"id": athlete_id}, status=201)
 
@@ -178,7 +203,8 @@ async def update_athlete(request: web.Request) -> web.Response:
     body = await _json_body(request)
     name = service.clean_name(body.get("full_name"))
     birth = service.clean_birth_date(body.get("birth_date"))
-    if not await db.update_athlete(athlete_id, name, birth):
+    group_id = await _clean_group(db, body.get("group_id"))
+    if not await db.update_athlete(athlete_id, name, birth, group_id):
         raise ApiError(404, "Спортсмен не найден")
     return web.json_response({"ok": True})
 
@@ -192,13 +218,39 @@ async def delete_athlete(request: web.Request) -> web.Response:
     return web.json_response({"ok": True})
 
 
+async def renew_athlete(request: web.Request) -> web.Response:
+    """Кнопка «Оплатил»: +1 месяц к текущему сроку, дата цикла не сбивается."""
+    db = request.app[DB_KEY]
+    athlete_id = _int_param(request, "id")
+    body = await _json_body(request) if request.can_read_body else {}
+    if "amount" in body:
+        amount = service.clean_amount(body["amount"])
+    else:
+        amount = await db.last_amount(athlete_id)  # та же сумма, что в прошлый раз
+    result = await db.renew(athlete_id, service.today(), amount)
+    if result is None:
+        raise ApiError(404, "Спортсмен не найден")
+    payment_id, period_start = result
+    return web.json_response({
+        "id": payment_id,
+        "period_start": _iso(period_start),
+        "paid_until": _iso(service.add_months(period_start, service.PAID_MONTHS)),
+    }, status=201)
+
+
 async def create_payment(request: web.Request) -> web.Response:
+    """Оплата с выбранным началом периода (например, чтобы сдвинуть цикл после перерыва)."""
     db = request.app[DB_KEY]
     athlete_id = _int_param(request, "id")
     body = await _json_body(request)
-    paid_on = service.clean_paid_on(body.get("paid_on"))
+    if body.get("period_start"):
+        period_start = service.clean_period_start(body["period_start"])
+        paid_on = service.clean_paid_on(body["paid_on"]) if body.get("paid_on") else service.today()
+    else:
+        paid_on = service.clean_paid_on(body.get("paid_on"))
+        period_start = paid_on
     amount = service.clean_amount(body.get("amount"))
-    payment_id = await db.add_payment(athlete_id, paid_on, amount)
+    payment_id = await db.add_payment(athlete_id, paid_on, period_start, amount)
     if payment_id is None:
         raise ApiError(404, "Спортсмен не найден")
     return web.json_response({"id": payment_id}, status=201)
@@ -209,6 +261,39 @@ async def delete_payment(request: web.Request) -> web.Response:
     payment_id = _int_param(request, "id")
     if await db.delete_payment(payment_id) is None:
         raise ApiError(404, "Оплата не найдена")
+    return web.json_response({"ok": True})
+
+
+# ---------- группы ----------
+async def list_groups(request: web.Request) -> web.Response:
+    return web.json_response([_group_json(g) for g in await request.app[DB_KEY].list_groups()])
+
+
+async def create_group(request: web.Request) -> web.Response:
+    body = await _json_body(request)
+    name = service.clean_group_name(body.get("name"))
+    group_id = await request.app[DB_KEY].add_group(name)
+    if group_id is None:
+        raise ApiError(409, "Группа с таким названием уже есть")
+    return web.json_response({"id": group_id}, status=201)
+
+
+async def rename_group(request: web.Request) -> web.Response:
+    group_id = _int_param(request, "id")
+    body = await _json_body(request)
+    name = service.clean_group_name(body.get("name"))
+    result = await request.app[DB_KEY].rename_group(group_id, name)
+    if result is None:
+        raise ApiError(409, "Группа с таким названием уже есть")
+    if not result:
+        raise ApiError(404, "Группа не найдена")
+    return web.json_response({"ok": True})
+
+
+async def delete_group(request: web.Request) -> web.Response:
+    group_id = _int_param(request, "id")
+    if not await request.app[DB_KEY].delete_group(group_id):
+        raise ApiError(404, "Группа не найдена")
     return web.json_response({"ok": True})
 
 
@@ -223,6 +308,11 @@ def create_app(db: Database) -> web.Application:
     app.router.add_get("/api/athletes/{id}", get_athlete)
     app.router.add_put("/api/athletes/{id}", update_athlete)
     app.router.add_delete("/api/athletes/{id}", delete_athlete)
+    app.router.add_post("/api/athletes/{id}/renew", renew_athlete)
     app.router.add_post("/api/athletes/{id}/payments", create_payment)
     app.router.add_delete("/api/payments/{id}", delete_payment)
+    app.router.add_get("/api/groups", list_groups)
+    app.router.add_post("/api/groups", create_group)
+    app.router.add_put("/api/groups/{id}", rename_group)
+    app.router.add_delete("/api/groups/{id}", delete_group)
     return app
