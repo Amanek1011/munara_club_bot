@@ -1,0 +1,26 @@
+# Render Blueprint: New → Blueprint → выберите этот репозиторий. Инструкция — DEPLOY.md.
+services:
+  - type: web
+    name: kungfu-bot
+    runtime: docker
+    plan: free
+    region: frankfurt
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: TOKEN            # токен от @BotFather
+        sync: false
+      - key: ADMIN_ID         # Telegram ID администраторов через запятую
+        sync: false
+      - key: DATABASE_URL     # строка подключения к PostgreSQL (например, Neon)
+        sync: false
+      - key: USE_WEBHOOK
+        value: "1"
+      - key: TIMEZONE
+        value: Asia/Bishkek
+      - key: REMINDER_TIME
+        value: "18:00"
+      - key: REMINDER_DAYS
+        value: "0,2,4"
+      - key: CURRENCY
+        value: сом

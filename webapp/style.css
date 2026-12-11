@@ -1,0 +1,147 @@
+/* Цвета берутся из темы Telegram; запасные значения — для открытия в обычном браузере */
+:root {
+  --bg: var(--tg-theme-secondary-bg-color, #f1f2f6);
+  --card: var(--tg-theme-section-bg-color, var(--tg-theme-bg-color, #ffffff));
+  --text: var(--tg-theme-text-color, #15171c);
+  --hint: var(--tg-theme-hint-color, #8a8f99);
+  --accent: var(--tg-theme-button-color, #2f7cf6);
+  --accent-text: var(--tg-theme-button-text-color, #ffffff);
+  --danger: var(--tg-theme-destructive-text-color, #e5484d);
+  --sep: color-mix(in srgb, var(--hint) 22%, transparent);
+
+  --red: #e5484d;
+  --yellow: #e2a400;
+  --green: #30a46c;
+  --grey: #8a8f99;
+
+  --radius: 14px;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not(.tg) {
+    --bg: #101114; --card: #1c1d22; --text: #eceef2; --hint: #8b919c;
+  }
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  background: var(--bg);
+  color: var(--text);
+  font: 15px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  -webkit-tap-highlight-color: transparent;
+  min-height: 100vh;
+}
+button, input { font: inherit; color: inherit; }
+button { cursor: pointer; border: 0; background: none; padding: 0; }
+[hidden] { display: none !important; }
+
+#app { max-width: 640px; margin: 0 auto; padding: 12px 12px 96px; }
+.loading, .empty { text-align: center; color: var(--hint); padding: 48px 16px; }
+
+/* ---------- шапка списка ---------- */
+.summary {
+  display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 10px;
+}
+.chip {
+  background: var(--card); border-radius: 12px; padding: 8px 4px; text-align: center;
+  border: 2px solid transparent; transition: border-color .15s;
+}
+.chip b { display: block; font-size: 20px; line-height: 1.2; }
+.chip span { font-size: 11px; color: var(--hint); }
+.chip.active { border-color: var(--accent); }
+.chip.overdue b { color: var(--red); }
+.chip.soon b { color: var(--yellow); }
+.chip.ok b { color: var(--green); }
+
+.income { font-size: 13px; color: var(--hint); margin: 0 4px 10px; }
+.income b { color: var(--text); }
+
+.search {
+  width: 100%; border: 0; border-radius: 12px; padding: 11px 14px; margin-bottom: 12px;
+  background: var(--card); outline: none;
+}
+
+/* ---------- список ---------- */
+.list { background: var(--card); border-radius: var(--radius); overflow: hidden; }
+.row {
+  display: flex; align-items: center; gap: 12px; width: 100%; text-align: left;
+  padding: 12px 14px; border-bottom: 1px solid var(--sep);
+}
+.row:last-child { border-bottom: 0; }
+.row:active { background: var(--sep); }
+.dot { width: 10px; height: 10px; border-radius: 50%; flex: none; }
+.dot.overdue { background: var(--red); }
+.dot.soon { background: var(--yellow); }
+.dot.ok { background: var(--green); }
+.dot.none { background: var(--grey); }
+.row-main { flex: 1; min-width: 0; }
+.row-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.row-sub { font-size: 13px; color: var(--hint); }
+.row-sub.overdue { color: var(--red); }
+.row-sub.soon { color: var(--yellow); }
+.chev { color: var(--hint); }
+
+/* ---------- кнопки ---------- */
+.btn {
+  display: block; width: 100%; padding: 13px; border-radius: 12px; font-weight: 600;
+  background: var(--accent); color: var(--accent-text); text-align: center;
+}
+.btn:disabled { opacity: .5; }
+.btn.secondary { background: var(--card); color: var(--accent); }
+.btn.danger { background: var(--card); color: var(--danger); }
+.btn + .btn { margin-top: 8px; }
+.fab {
+  position: fixed; left: 50%; transform: translateX(-50%); bottom: 16px;
+  width: calc(100% - 24px); max-width: 616px; box-shadow: 0 6px 20px rgb(0 0 0 / .18);
+  padding-bottom: calc(13px + env(safe-area-inset-bottom) * .5);
+}
+.back { color: var(--accent); padding: 4px 0 12px; font-weight: 500; }
+
+/* ---------- карточка спортсмена ---------- */
+h1 { font-size: 22px; margin: 4px 0 2px; word-break: break-word; }
+.meta { color: var(--hint); font-size: 14px; margin-bottom: 14px; }
+.status-card {
+  background: var(--card); border-radius: var(--radius); padding: 14px; margin-bottom: 12px;
+  border-left: 5px solid var(--grey);
+}
+.status-card.overdue { border-color: var(--red); }
+.status-card.soon { border-color: var(--yellow); }
+.status-card.ok { border-color: var(--green); }
+.status-title { font-size: 17px; font-weight: 700; }
+.status-card .row-sub { margin-top: 2px; }
+
+.section-title {
+  font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--hint);
+  margin: 20px 4px 6px;
+}
+.pay-row { display: flex; align-items: center; padding: 11px 14px; border-bottom: 1px solid var(--sep); }
+.pay-row:last-child { border-bottom: 0; }
+.pay-row .grow { flex: 1; }
+.pay-row .amount { color: var(--hint); margin-right: 12px; }
+.icon-btn { color: var(--danger); font-size: 18px; padding: 2px 6px; }
+
+.actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 16px; }
+.actions .btn + .btn { margin-top: 0; }
+
+/* ---------- формы ---------- */
+.form { background: var(--card); border-radius: var(--radius); padding: 4px 14px; margin-bottom: 14px; }
+.field { display: block; padding: 10px 0; border-bottom: 1px solid var(--sep); }
+.field:last-child { border-bottom: 0; }
+.field span { display: block; font-size: 12px; color: var(--hint); margin-bottom: 2px; }
+.field input {
+  width: 100%; border: 0; background: transparent; outline: none; padding: 4px 0; font-size: 16px;
+  min-height: 28px;
+}
+.hint { font-size: 13px; color: var(--hint); margin: -6px 4px 14px; }
+.error { color: var(--danger); font-size: 14px; margin: 0 4px 12px; }
+
+/* ---------- уведомление ---------- */
+.toast {
+  position: fixed; left: 50%; bottom: 84px; transform: translateX(-50%);
+  background: rgb(30 30 34 / .94); color: #fff; padding: 10px 14px; border-radius: 12px;
+  display: flex; gap: 14px; align-items: center; max-width: calc(100% - 32px);
+  font-size: 14px; z-index: 10; box-shadow: 0 6px 20px rgb(0 0 0 / .25);
+}
+.toast span, .toast button { white-space: nowrap; }
+.toast button { color: #6fb1ff; font-weight: 600; }

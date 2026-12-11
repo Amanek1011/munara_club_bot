@@ -1,0 +1,5 @@
+# Caddy сам получает и продлевает сертификат Let's Encrypt для домена
+{$DOMAIN} {
+	encode gzip
+	reverse_proxy bot:8080
+}
