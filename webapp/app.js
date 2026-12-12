@@ -21,6 +21,7 @@ const MONTHS_IN = ["январе", "феврале", "марте", "апреле
 
 const state = {
   stack: [],          // история экранов: [{ view, params }]
+  me: null,           // ответ /api/me: пользователь и его зал
   list: null,         // ответ /api/athletes
   filter: "all",      // фильтр по статусу
   group: loadPref("group", "all"),  // "all" | "none" | id группы
@@ -251,6 +252,8 @@ function bindBack() {
 }
 
 const VIEWS = {
+  onboarding: () => renderOnboarding(),
+  settings: () => renderSettings(),
   list: () => renderList(),
   detail: (p) => renderDetail(p.id),
   athleteForm: (p) => renderAthleteForm(p.id),
@@ -265,7 +268,7 @@ async function render() {
   setMain(null);
   const { view, params } = state.stack[state.stack.length - 1];
   try {
-    if (!state.list) await loadList();
+    if (!state.list && state.me.gym) await loadList();
     await VIEWS[view](params);
   } catch (e) {
     showError(e);
@@ -310,8 +313,8 @@ async function renderList() {
   app.innerHTML = `
     <header class="page-head">
       <div class="head-row">
-        <h1>Спортсмены</h1>
-        <button class="link" data-action="groups">Группы</button>
+        <h1>${esc(state.me.gym.name)}</h1>
+        <button class="link" data-action="settings">Настройки</button>
       </div>
       <div class="meta" id="subtitle"></div>
     </header>
@@ -343,7 +346,7 @@ async function renderList() {
     savePref("sort", state.sort);
     drawRows();
   };
-  app.querySelector("[data-action=groups]").onclick = () => go("groups");
+  app.querySelector("[data-action=settings]").onclick = () => go("settings");
   const search = app.querySelector(".search");
   // Перерисовываем только список, чтобы поле поиска не теряло фокус
   search.oninput = () => { state.search = search.value; drawRows(); };
@@ -414,7 +417,8 @@ function drawRows() {
   const rows = document.getElementById("rows");
   if (!visible.length) {
     rows.innerHTML = `<div class="empty">${state.list.athletes.length
-      ? "Никого не найдено" : "Пока никого нет. Добавьте первого спортсмена."}</div>`;
+      ? "Никого не найдено"
+      : "Пока никого нет. Добавьте первого спортсмена. Группы (например, по времени тренировок) создаются в настройках."}</div>`;
   } else if (state.sort === "group" && groups().length) {
     // Заголовок с названием группы, нумерация внутри каждой группы своя
     rows.innerHTML = splitByGroup(visible).map((block) => `
@@ -754,6 +758,99 @@ async function renderFreezeForm(id) {
   });
 }
 
+// ---------- экран: создание зала ----------
+async function renderOnboarding() {
+  if (!state.me.can_create_gym) {
+    app.innerHTML = `<div class="empty">Регистрация новых залов пока закрыта. Напишите владельцу бота.<br>
+      Ваш Telegram ID: ${state.me.user.id}</div>`;
+    return;
+  }
+  app.innerHTML = `
+    <h1>Ваш зал</h1>
+    <div class="meta">Создайте зал, чтобы вести учёт оплат. Группы и спортсменов добавите потом.</div>
+    <form novalidate>
+      <div class="form">
+        <label class="field"><span>Название зала</span>
+          <input name="name" maxlength="80" autocomplete="off" placeholder="Например, Кунг-фу 5 мкр" required></label>
+      </div>
+      ${formTail}
+    </form>
+  `;
+  const form = app.querySelector("form");
+  form.name.focus();
+  bindForm(form, "Создать зал", async () => {
+    await api("POST", "/api/gyms", { name: form.name.value });
+    state.me = await api("GET", "/api/me");
+    state.list = null;
+    state.stack = [{ view: "list", params: {} }];
+    haptic("success");
+    await render();
+  });
+}
+
+// ---------- экран: настройки зала ----------
+const WEEKDAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
+
+async function renderSettings() {
+  const gym = state.me.gym;
+  const owner = gym.role === "owner";
+  const chosen = new Set(gym.reminder_days);
+
+  app.innerHTML = `
+    ${backLink()}
+    <h1>Настройки</h1>
+    <div class="list"><button class="action" data-action="groups">Группы
+      <span class="action-hint">${groups().length}</span></button></div>
+    ${owner ? `
+    <div class="section-title">Зал</div>
+    <form novalidate>
+      <div class="form">
+        <label class="field"><span>Название</span>
+          <input name="name" maxlength="80" autocomplete="off" required value="${esc(gym.name)}"></label>
+        <label class="field"><span>Валюта</span>
+          <input name="currency" maxlength="10" autocomplete="off" required value="${esc(gym.currency)}"></label>
+      </div>
+      <div class="section-title">Напоминания о должниках</div>
+      <div class="form">
+        <label class="field"><span>Время</span>
+          <input name="reminder_time" type="time" required value="${gym.reminder_time}"></label>
+        <div class="field"><span>Дни</span>
+          <div class="days">${WEEKDAYS.map((d, i) =>
+            `<button type="button" class="day ${chosen.has(i) ? "active" : ""}" data-day="${i}">${d}</button>`).join("")}
+          </div>
+        </div>
+      </div>
+      <div class="hint">В эти дни бот пришлёт список должников всем сотрудникам зала. Не выбрано ни одного дня — напоминаний не будет.</div>
+      ${formTail}
+    </form>` : `<div class="hint" style="margin-top:12px">Настройки зала меняет владелец.</div>`}
+  `;
+
+  bindBack();
+  app.querySelector("[data-action=groups]").onclick = () => go("groups");
+  if (!owner) return;
+  app.querySelectorAll("[data-day]").forEach((el) => {
+    el.onclick = () => {
+      const d = Number(el.dataset.day);
+      if (chosen.has(d)) chosen.delete(d); else chosen.add(d);
+      el.classList.toggle("active", chosen.has(d));
+    };
+  });
+  const form = app.querySelector("form");
+  bindForm(form, "Сохранить", async () => {
+    await api("PUT", "/api/gym", {
+      name: form.name.value,
+      currency: form.currency.value,
+      reminder_time: form.reminder_time.value,
+      reminder_days: [...chosen],
+    });
+    state.me = await api("GET", "/api/me");
+    state.list = null;
+    haptic("success");
+    back();
+    toast("Настройки сохранены");
+  });
+}
+
 // ---------- экран: группы ----------
 async function renderGroups() {
   const list = groups();
@@ -823,7 +920,7 @@ async function renderGroupForm(id) {
 }
 
 // ---------- запуск ----------
-(function init() {
+(async function init() {
   if (!tg || !tg.initData) {
     app.innerHTML = `<div class="empty">Откройте это приложение через кнопку в Telegram-боте.</div>`;
     return;
@@ -837,6 +934,13 @@ async function renderGroupForm(id) {
   } else {
     mainBtnEl.onclick = onMainClick;
   }
-  state.stack = [{ view: "list", params: {} }];
+  try {
+    state.me = await api("GET", "/api/me");
+  } catch (e) {
+    if (e instanceof AuthError) return showError(e);
+    app.innerHTML = `<div class="empty">Не удалось загрузить данные. Проверьте интернет и откройте приложение заново.</div>`;
+    return;
+  }
+  state.stack = [{ view: state.me.gym ? "list" : "onboarding", params: {} }];
   render();
 })();

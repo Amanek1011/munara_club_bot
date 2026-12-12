@@ -146,6 +146,15 @@ h1 { font-size: 24px; font-weight: 700; margin: 8px 4px 2px; word-break: break-w
   padding: 13px var(--pad); min-height: 48px; color: var(--link);
 }
 .action.danger { color: var(--danger); }
+.action { display: flex; justify-content: space-between; align-items: center; }
+.action-hint { color: var(--hint); }
+
+.days { display: grid; grid-template-columns: repeat(7, 1fr); gap: 6px; padding: 6px 0 4px; }
+.day {
+  min-height: 38px; border-radius: 10px; font-size: 14px; text-align: center;
+  background: var(--bg); color: var(--text);
+}
+.day.active { background: var(--accent); color: var(--accent-text); }
 .danger-zone { margin-top: 24px; }
 
 .line {

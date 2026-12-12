@@ -1,5 +1,13 @@
 """Работа с PostgreSQL.
 
+Бот обслуживает много залов. Каждый зал (gyms) видит только свои данные:
+группы и спортсмены хранят gym_id, а оплаты и заморозки принадлежат залу через спортсмена.
+Поэтому КАЖДЫЙ метод, работающий с данными зала, принимает gym_id и фильтрует по нему —
+так один зал не может ни увидеть, ни изменить данные другого, даже подобрав чужой id.
+
+Сотрудники (staff) — пользователи Telegram, привязанные к залу. Пока один пользователь
+работает в одном зале.
+
 ID спортсменов стабильны и никогда не перенумеровываются.
 Каждая оплата — отдельная запись в payments (история):
   * paid_on      — когда деньги фактически внесены (для дохода за месяц);
@@ -8,7 +16,9 @@ ID спортсменов стабильны и никогда не перену
 _sync_last_payment() в той же транзакции. Срок «оплачено до» = last_payment + 1 месяц
 + дни заморозок этого месяца (таблица freezes, расчёт в service.paid_until).
 """
-from datetime import date
+import logging
+from dataclasses import dataclass
+from datetime import date, time
 from decimal import Decimal
 
 import asyncpg
@@ -16,7 +26,29 @@ import asyncpg
 import service
 from service import Freeze
 
+log = logging.getLogger(__name__)
+
 SCHEMA = """
+-- Залы и их настройки
+CREATE TABLE IF NOT EXISTS gyms (
+    id            SERIAL PRIMARY KEY,
+    name          VARCHAR(80) NOT NULL,
+    currency      VARCHAR(10) NOT NULL DEFAULT 'сом',
+    reminder_time TIME NOT NULL DEFAULT '18:00',
+    reminder_days SMALLINT[] NOT NULL DEFAULT '{0,2,4}',
+    created_by    BIGINT,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Сотрудники залов (пока один пользователь — один зал)
+CREATE TABLE IF NOT EXISTS staff (
+    user_id    BIGINT PRIMARY KEY,
+    gym_id     INTEGER NOT NULL REFERENCES gyms(id) ON DELETE CASCADE,
+    role       VARCHAR(10) NOT NULL DEFAULT 'owner' CHECK (role IN ('owner', 'admin')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS staff_gym_idx ON staff (gym_id);
+
 -- Группы. Таблица могла остаться от прошлой версии бота — приводим её к нужному виду
 CREATE TABLE IF NOT EXISTS groups (
     group_id   SERIAL PRIMARY KEY,
@@ -25,7 +57,10 @@ CREATE TABLE IF NOT EXISTS groups (
 );
 UPDATE groups SET group_name = 'Группа ' || group_id WHERE group_name IS NULL;
 ALTER TABLE groups ALTER COLUMN group_name SET NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS groups_name_uq ON groups (lower(group_name));
+ALTER TABLE groups ADD COLUMN IF NOT EXISTS gym_id INTEGER REFERENCES gyms(id) ON DELETE CASCADE;
+-- Название группы уникально внутри зала (раньше было уникально глобально)
+DROP INDEX IF EXISTS groups_name_uq;
+CREATE UNIQUE INDEX IF NOT EXISTS groups_gym_name_uq ON groups (gym_id, lower(group_name));
 
 CREATE TABLE IF NOT EXISTS athletes (
     id           SERIAL PRIMARY KEY,
@@ -37,6 +72,8 @@ CREATE TABLE IF NOT EXISTS athletes (
 ALTER TABLE athletes ALTER COLUMN last_payment DROP NOT NULL;
 ALTER TABLE athletes ALTER COLUMN birth_date DROP NOT NULL;
 ALTER TABLE athletes ADD COLUMN IF NOT EXISTS group_id INTEGER;
+ALTER TABLE athletes ADD COLUMN IF NOT EXISTS gym_id INTEGER REFERENCES gyms(id) ON DELETE CASCADE;
+CREATE INDEX IF NOT EXISTS athletes_gym_idx ON athletes (gym_id);
 -- При удалении группы спортсмены остаются, просто без группы (раньше было CASCADE — удаляло людей)
 ALTER TABLE athletes DROP CONSTRAINT IF EXISTS athletes_group_id_fkey;
 ALTER TABLE athletes ADD CONSTRAINT athletes_group_id_fkey
@@ -65,7 +102,7 @@ CREATE TABLE IF NOT EXISTS freezes (
 );
 CREATE INDEX IF NOT EXISTS freezes_athlete_idx ON freezes (athlete_id, start_date);
 
--- Служебные значения бота (например, дата последнего напоминания)
+-- Служебные значения бота (например, дата последнего напоминания зала)
 CREATE TABLE IF NOT EXISTS bot_state (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -87,6 +124,16 @@ ATHLETE_COLUMNS = """
     FROM athletes a LEFT JOIN groups g ON g.group_id = a.group_id
 """
 
+GYM_COLUMNS = "g.id, g.name, g.currency, g.reminder_time, g.reminder_days"
+
+
+@dataclass(frozen=True)
+class GymSettings:
+    """Настройки нового зала (по умолчанию берутся из .env)."""
+    currency: str = "сом"
+    reminder_time: time = time(18, 0)
+    reminder_days: tuple[int, ...] = (0, 2, 4)
+
 
 class Database:
     def __init__(self, **connect_params):
@@ -102,76 +149,172 @@ class Database:
             await self.pool.close()
             self.pool = None
 
-    async def create_tables(self) -> None:
+    async def create_tables(
+        self, legacy_admins=(), defaults: GymSettings = GymSettings(), legacy_gym_name: str = "Мой зал"
+    ) -> None:
+        """Создаёт/обновляет схему. Данные версии «один зал» (без gym_id) переносятся в зал
+        legacy_gym_name, а пользователи из legacy_admins (бывший ADMIN_ID) становятся его владельцами."""
         async with self.pool.acquire() as conn, conn.transaction():
             await conn.execute(SCHEMA)
+            orphans = await conn.fetchval(
+                """SELECT EXISTS (SELECT 1 FROM athletes WHERE gym_id IS NULL)
+                       OR EXISTS (SELECT 1 FROM groups WHERE gym_id IS NULL)"""
+            )
+            if not orphans:
+                return
+            if not legacy_admins:
+                log.warning("Есть данные без зала, но ADMIN_ID не задан — не знаю, кому их отдать")
+                return
+            gym_id = await self._insert_gym(conn, legacy_gym_name, defaults, min(legacy_admins))
+            await conn.execute("UPDATE groups SET gym_id = $1 WHERE gym_id IS NULL", gym_id)
+            await conn.execute("UPDATE athletes SET gym_id = $1 WHERE gym_id IS NULL", gym_id)
+            for user_id in legacy_admins:
+                await conn.execute(
+                    "INSERT INTO staff (user_id, gym_id, role) VALUES ($1, $2, 'owner') ON CONFLICT DO NOTHING",
+                    user_id, gym_id,
+                )
+            log.info("Данные прежней версии перенесены в зал «%s» (id %s)", legacy_gym_name, gym_id)
+
+    # ---------- залы и сотрудники ----------
+    @staticmethod
+    async def _insert_gym(conn, name: str, s: GymSettings, created_by: int | None) -> int:
+        return await conn.fetchval(
+            """INSERT INTO gyms (name, currency, reminder_time, reminder_days, created_by)
+               VALUES ($1, $2, $3, $4, $5) RETURNING id""",
+            name, s.currency, s.reminder_time, list(s.reminder_days), created_by,
+        )
+
+    async def get_membership(self, user_id: int) -> asyncpg.Record | None:
+        """Зал пользователя и его роль, или None, если он ни в одном зале."""
+        return await self.pool.fetchrow(
+            f"SELECT {GYM_COLUMNS}, s.role FROM staff s JOIN gyms g ON g.id = s.gym_id WHERE s.user_id = $1",
+            user_id,
+        )
+
+    async def create_gym(self, user_id: int, name: str, settings: GymSettings) -> int | None:
+        """Создаёт зал, пользователь становится владельцем. None — он уже работает в зале."""
+        try:
+            async with self.pool.acquire() as conn, conn.transaction():
+                gym_id = await self._insert_gym(conn, name, settings, user_id)
+                added = await conn.fetchval(
+                    """INSERT INTO staff (user_id, gym_id, role) VALUES ($1, $2, 'owner')
+                       ON CONFLICT (user_id) DO NOTHING RETURNING user_id""",
+                    user_id, gym_id,
+                )
+                if added is None:
+                    raise _AlreadyMember()  # откатывает транзакцию: лишний зал не создаётся
+                return gym_id
+        except _AlreadyMember:
+            return None
+
+    async def update_gym(self, gym_id: int, name: str, currency: str, reminder_time: time,
+                         reminder_days: list[int]) -> None:
+        await self.pool.execute(
+            """UPDATE gyms SET name = $2, currency = $3, reminder_time = $4, reminder_days = $5
+               WHERE id = $1""",
+            gym_id, name, currency, reminder_time, reminder_days,
+        )
+
+    async def list_gyms(self) -> list[asyncpg.Record]:
+        return await self.pool.fetch(f"SELECT {GYM_COLUMNS} FROM gyms g ORDER BY g.id")
+
+    async def staff_ids(self, gym_id: int) -> list[int]:
+        rows = await self.pool.fetch("SELECT user_id FROM staff WHERE gym_id = $1", gym_id)
+        return [r["user_id"] for r in rows]
+
+    async def stats(self) -> asyncpg.Record:
+        """Сводка для владельца бота."""
+        return await self.pool.fetchrow(
+            """SELECT (SELECT COUNT(*) FROM gyms) AS gyms,
+                      (SELECT COUNT(*) FROM athletes WHERE gym_id IS NOT NULL) AS athletes,
+                      (SELECT COUNT(*) FROM payments WHERE paid_on >= date_trunc('month', now())) AS payments"""
+        )
 
     # ---------- группы ----------
-    async def list_groups(self) -> list[asyncpg.Record]:
+    async def list_groups(self, gym_id: int) -> list[asyncpg.Record]:
         return await self.pool.fetch(
             """SELECT g.group_id AS id, g.group_name AS name, COUNT(a.id) AS athletes
                FROM groups g LEFT JOIN athletes a ON a.group_id = g.group_id
-               GROUP BY g.group_id ORDER BY lower(g.group_name)"""
+               WHERE g.gym_id = $1
+               GROUP BY g.group_id ORDER BY lower(g.group_name)""",
+            gym_id,
         )
 
-    async def group_exists(self, group_id: int) -> bool:
-        return bool(await self.pool.fetchval("SELECT 1 FROM groups WHERE group_id = $1", group_id))
+    async def group_exists(self, gym_id: int, group_id: int) -> bool:
+        return bool(await self.pool.fetchval(
+            "SELECT 1 FROM groups WHERE group_id = $1 AND gym_id = $2", group_id, gym_id
+        ))
 
-    async def add_group(self, name: str) -> int | None:
+    async def add_group(self, gym_id: int, name: str) -> int | None:
         """None — группа с таким названием уже есть."""
         try:
             return await self.pool.fetchval(
-                "INSERT INTO groups (group_name) VALUES ($1) RETURNING group_id", name
+                "INSERT INTO groups (gym_id, group_name) VALUES ($1, $2) RETURNING group_id", gym_id, name
             )
         except asyncpg.UniqueViolationError:
             return None
 
-    async def rename_group(self, group_id: int, name: str) -> bool | None:
+    async def rename_group(self, gym_id: int, group_id: int, name: str) -> bool | None:
         """True — переименовано, False — группы нет, None — название занято."""
         try:
             result = await self.pool.execute(
-                "UPDATE groups SET group_name = $1 WHERE group_id = $2", name, group_id
+                "UPDATE groups SET group_name = $1 WHERE group_id = $2 AND gym_id = $3", name, group_id, gym_id
             )
         except asyncpg.UniqueViolationError:
             return None
         return result != "UPDATE 0"
 
-    async def delete_group(self, group_id: int) -> bool:
+    async def delete_group(self, gym_id: int, group_id: int) -> bool:
         # Спортсмены группы не удаляются: group_id станет NULL (ON DELETE SET NULL)
-        result = await self.pool.execute("DELETE FROM groups WHERE group_id = $1", group_id)
+        result = await self.pool.execute(
+            "DELETE FROM groups WHERE group_id = $1 AND gym_id = $2", group_id, gym_id
+        )
         return result != "DELETE 0"
 
     # ---------- спортсмены ----------
-    async def list_athletes(self) -> list[dict]:
-        """Спортсмены с заморозками текущего периода (ключ 'freezes')."""
-        rows = await self.pool.fetch(f"SELECT {ATHLETE_COLUMNS} ORDER BY a.full_name, a.id")
-        freezes = await self._current_freezes(self.pool)
+    async def list_athletes(self, gym_id: int) -> list[dict]:
+        """Спортсмены зала с заморозками текущего периода (ключ 'freezes')."""
+        rows = await self.pool.fetch(
+            f"SELECT {ATHLETE_COLUMNS} WHERE a.gym_id = $1 ORDER BY a.full_name, a.id", gym_id
+        )
+        freezes = await self._current_freezes(self.pool, gym_id)
         return [{**r, "freezes": freezes.get(r["id"], [])} for r in rows]
 
-    async def get_athlete(self, athlete_id: int) -> dict | None:
-        row = await self.pool.fetchrow(f"SELECT {ATHLETE_COLUMNS} WHERE a.id = $1", athlete_id)
+    async def get_athlete(self, gym_id: int, athlete_id: int) -> dict | None:
+        row = await self.pool.fetchrow(
+            f"SELECT {ATHLETE_COLUMNS} WHERE a.id = $1 AND a.gym_id = $2", athlete_id, gym_id
+        )
         if row is None:
             return None
-        freezes = await self._current_freezes(self.pool, athlete_id)
+        freezes = await self._current_freezes(self.pool, gym_id, athlete_id)
         return {**row, "freezes": freezes.get(athlete_id, [])}
 
     @staticmethod
-    async def _current_freezes(conn, athlete_id: int | None = None) -> dict[int, list[Freeze]]:
+    async def _current_freezes(conn, gym_id: int, athlete_id: int | None = None) -> dict[int, list[Freeze]]:
         """Заморозки, начатые в текущем оплаченном периоде (start_date >= last_payment)."""
         rows = await conn.fetch(
             """SELECT f.id, f.athlete_id, f.start_date, f.end_date
                FROM freezes f JOIN athletes a ON a.id = f.athlete_id
-               WHERE f.start_date >= a.last_payment AND ($1::int IS NULL OR f.athlete_id = $1)
+               WHERE a.gym_id = $1 AND f.start_date >= a.last_payment
+                 AND ($2::int IS NULL OR f.athlete_id = $2)
                ORDER BY f.start_date""",
-            athlete_id,
+            gym_id, athlete_id,
         )
         result: dict[int, list[Freeze]] = {}
         for r in rows:
             result.setdefault(r["athlete_id"], []).append(Freeze(r["id"], r["start_date"], r["end_date"]))
         return result
 
+    @staticmethod
+    async def _lock_athlete(conn, gym_id: int, athlete_id: int) -> asyncpg.Record | None:
+        """Блокирует строку спортсмена этого зала до конца транзакции (None — нет такого в зале)."""
+        return await conn.fetchrow(
+            "SELECT last_payment FROM athletes WHERE id = $1 AND gym_id = $2 FOR UPDATE", athlete_id, gym_id
+        )
+
     async def add_athlete(
         self,
+        gym_id: int,
         full_name: str,
         birth_date: date | None,
         group_id: int | None,
@@ -180,8 +323,9 @@ class Database:
     ) -> int:
         async with self.pool.acquire() as conn, conn.transaction():
             athlete_id = await conn.fetchval(
-                "INSERT INTO athletes (full_name, birth_date, group_id) VALUES ($1, $2, $3) RETURNING id",
-                full_name, birth_date, group_id,
+                """INSERT INTO athletes (gym_id, full_name, birth_date, group_id)
+                   VALUES ($1, $2, $3, $4) RETURNING id""",
+                gym_id, full_name, birth_date, group_id,
             )
             if paid_on is not None:
                 await conn.execute(
@@ -193,35 +337,39 @@ class Database:
         return athlete_id
 
     async def update_athlete(
-        self, athlete_id: int, full_name: str, birth_date: date | None, group_id: int | None
+        self, gym_id: int, athlete_id: int, full_name: str, birth_date: date | None, group_id: int | None
     ) -> bool:
         result = await self.pool.execute(
-            "UPDATE athletes SET full_name = $1, birth_date = $2, group_id = $3 WHERE id = $4",
-            full_name, birth_date, group_id, athlete_id,
+            """UPDATE athletes SET full_name = $1, birth_date = $2, group_id = $3
+               WHERE id = $4 AND gym_id = $5""",
+            full_name, birth_date, group_id, athlete_id, gym_id,
         )
         return result != "UPDATE 0"
 
-    async def delete_athlete(self, athlete_id: int) -> bool:
-        # История оплат удаляется каскадно (ON DELETE CASCADE)
-        result = await self.pool.execute("DELETE FROM athletes WHERE id = $1", athlete_id)
+    async def delete_athlete(self, gym_id: int, athlete_id: int) -> bool:
+        # История оплат и заморозки удаляются каскадно (ON DELETE CASCADE)
+        result = await self.pool.execute(
+            "DELETE FROM athletes WHERE id = $1 AND gym_id = $2", athlete_id, gym_id
+        )
         return result != "DELETE 0"
 
     # ---------- оплаты ----------
-    async def list_payments(self, athlete_id: int, limit: int = 100) -> list[asyncpg.Record]:
+    async def list_payments(self, gym_id: int, athlete_id: int, limit: int = 100) -> list[asyncpg.Record]:
         return await self.pool.fetch(
-            """SELECT id, paid_on, period_start, amount FROM payments
-               WHERE athlete_id = $1 ORDER BY period_start DESC, id DESC LIMIT $2""",
-            athlete_id, limit,
+            """SELECT p.id, p.paid_on, p.period_start, p.amount
+               FROM payments p JOIN athletes a ON a.id = p.athlete_id
+               WHERE p.athlete_id = $1 AND a.gym_id = $2
+               ORDER BY p.period_start DESC, p.id DESC LIMIT $3""",
+            athlete_id, gym_id, limit,
         )
 
     async def add_payment(
-        self, athlete_id: int, paid_on: date, period_start: date, amount: Decimal | None
+        self, gym_id: int, athlete_id: int, paid_on: date, period_start: date, amount: Decimal | None
     ) -> int | None:
         """Оплата за период с period_start. Возвращает id оплаты или None, если спортсмена нет."""
         async with self.pool.acquire() as conn, conn.transaction():
             # FOR UPDATE — чтобы спортсмена не удалили посреди транзакции
-            exists = await conn.fetchval("SELECT 1 FROM athletes WHERE id = $1 FOR UPDATE", athlete_id)
-            if not exists:
+            if await self._lock_athlete(conn, gym_id, athlete_id) is None:
                 return None
             payment_id = await conn.fetchval(
                 """INSERT INTO payments (athlete_id, paid_on, period_start, amount)
@@ -231,7 +379,9 @@ class Database:
             await self._sync_last_payment(conn, athlete_id)
         return payment_id
 
-    async def renew(self, athlete_id: int, today: date, amount: Decimal | None) -> tuple[int, date] | None:
+    async def renew(
+        self, gym_id: int, athlete_id: int, today: date, amount: Decimal | None
+    ) -> tuple[int, date] | None:
         """Продлевает оплату на месяц, не сбивая дату: новый период начинается там,
         где закончился прошлый. Если оплат не было — с сегодняшнего дня.
 
@@ -239,16 +389,14 @@ class Database:
         Блокировка строки спортсмена не даёт двум одновременным нажатиям получить один период.
         """
         async with self.pool.acquire() as conn, conn.transaction():
-            row = await conn.fetchrow(
-                "SELECT last_payment FROM athletes WHERE id = $1 FOR UPDATE", athlete_id
-            )
+            row = await self._lock_athlete(conn, gym_id, athlete_id)
             if row is None:
                 return None
             last = row["last_payment"]
             if last is None:
                 period_start = today
             else:
-                freezes = (await self._current_freezes(conn, athlete_id)).get(athlete_id, [])
+                freezes = (await self._current_freezes(conn, gym_id, athlete_id)).get(athlete_id, [])
                 if any(f.is_active(today) for f in freezes):
                     raise service.ValidationError("Абонемент заморожен — сначала разморозьте его")
                 # Новый месяц начинается там, где кончился прошлый (с учётом заморозок)
@@ -261,45 +409,59 @@ class Database:
             await self._sync_last_payment(conn, athlete_id)
         return payment_id, period_start
 
-    async def last_amount(self, athlete_id: int) -> Decimal | None:
+    async def last_amount(self, gym_id: int, athlete_id: int) -> Decimal | None:
         return await self.pool.fetchval(
-            """SELECT amount FROM payments WHERE athlete_id = $1 AND amount IS NOT NULL
-               ORDER BY period_start DESC, id DESC LIMIT 1""",
-            athlete_id,
+            """SELECT p.amount FROM payments p JOIN athletes a ON a.id = p.athlete_id
+               WHERE p.athlete_id = $1 AND a.gym_id = $2 AND p.amount IS NOT NULL
+               ORDER BY p.period_start DESC, p.id DESC LIMIT 1""",
+            athlete_id, gym_id,
         )
 
-    async def delete_payment(self, payment_id: int) -> int | None:
-        """Удаляет оплату. Возвращает athlete_id или None, если оплаты не было."""
+    async def delete_payment(self, gym_id: int, payment_id: int) -> int | None:
+        """Удаляет оплату. Возвращает athlete_id или None, если такой оплаты в зале нет."""
         async with self.pool.acquire() as conn, conn.transaction():
             athlete_id = await conn.fetchval(
-                "DELETE FROM payments WHERE id = $1 RETURNING athlete_id", payment_id
+                """DELETE FROM payments p USING athletes a
+                   WHERE p.id = $1 AND a.id = p.athlete_id AND a.gym_id = $2
+                   RETURNING p.athlete_id""",
+                payment_id, gym_id,
             )
             if athlete_id is not None:
                 await self._sync_last_payment(conn, athlete_id)
         return athlete_id
 
+    async def month_income(self, gym_id: int, first_day: date, last_day: date) -> Decimal:
+        return await self.pool.fetchval(
+            """SELECT COALESCE(SUM(p.amount), 0) FROM payments p JOIN athletes a ON a.id = p.athlete_id
+               WHERE a.gym_id = $1 AND p.paid_on BETWEEN $2 AND $3""",
+            gym_id, first_day, last_day,
+        )
+
     # ---------- заморозки ----------
-    async def add_freeze(self, athlete_id: int, start: date, end: date | None, today: date) -> int | None:
+    async def add_freeze(
+        self, gym_id: int, athlete_id: int, start: date, end: date | None, today: date
+    ) -> int | None:
         """Добавляет заморозку. None — спортсмена нет; ValidationError — заморозить нельзя."""
         async with self.pool.acquire() as conn, conn.transaction():
-            row = await conn.fetchrow(
-                "SELECT last_payment FROM athletes WHERE id = $1 FOR UPDATE", athlete_id
-            )
+            row = await self._lock_athlete(conn, gym_id, athlete_id)
             if row is None:
                 return None
-            freezes = (await self._current_freezes(conn, athlete_id)).get(athlete_id, [])
+            freezes = (await self._current_freezes(conn, gym_id, athlete_id)).get(athlete_id, [])
             service.check_new_freeze(start, end, row["last_payment"], freezes, today)
             return await conn.fetchval(
                 "INSERT INTO freezes (athlete_id, start_date, end_date) VALUES ($1, $2, $3) RETURNING id",
                 athlete_id, start, end,
             )
 
-    async def stop_freeze(self, freeze_id: int, today: date) -> int | None:
+    async def stop_freeze(self, gym_id: int, freeze_id: int, today: date) -> int | None:
         """«Разморозить»: заморозка заканчивается сегодня. Если она ещё не началась — удаляется.
-        Возвращает athlete_id или None, если заморозки нет."""
+        Возвращает athlete_id или None, если такой заморозки в зале нет."""
         async with self.pool.acquire() as conn, conn.transaction():
             f = await conn.fetchrow(
-                "SELECT athlete_id, start_date, end_date FROM freezes WHERE id = $1 FOR UPDATE", freeze_id
+                """SELECT f.athlete_id, f.start_date, f.end_date
+                   FROM freezes f JOIN athletes a ON a.id = f.athlete_id
+                   WHERE f.id = $1 AND a.gym_id = $2 FOR UPDATE OF f""",
+                freeze_id, gym_id,
             )
             if f is None:
                 return None
@@ -309,28 +471,28 @@ class Database:
                 await conn.execute("UPDATE freezes SET end_date = $1 WHERE id = $2", today, freeze_id)
             return f["athlete_id"]
 
-    async def delete_freeze(self, freeze_id: int) -> int | None:
+    async def delete_freeze(self, gym_id: int, freeze_id: int) -> int | None:
         """Удаляет заморозку целиком (если её добавили по ошибке)."""
-        return await self.pool.fetchval("DELETE FROM freezes WHERE id = $1 RETURNING athlete_id", freeze_id)
-
-    async def month_income(self, first_day: date, last_day: date) -> Decimal:
         return await self.pool.fetchval(
-            "SELECT COALESCE(SUM(amount), 0) FROM payments WHERE paid_on BETWEEN $1 AND $2",
-            first_day, last_day,
+            """DELETE FROM freezes f USING athletes a
+               WHERE f.id = $1 AND a.id = f.athlete_id AND a.gym_id = $2
+               RETURNING f.athlete_id""",
+            freeze_id, gym_id,
         )
 
-    async def claim_reminder(self, day: date) -> bool:
-        """Атомарно помечает, что напоминание за day отправляется.
+    # ---------- служебное ----------
+    async def claim_reminder(self, gym_id: int, day: date) -> bool:
+        """Атомарно помечает, что напоминание зала за day отправляется.
 
         True — этот вызов первый за день и должен отправить напоминание; False — уже отправлено.
         Отметка хранится в базе, поэтому переживает перезапуски и сон хостинга.
         """
         claimed = await self.pool.fetchval(
-            """INSERT INTO bot_state (key, value) VALUES ('last_reminder', $1)
+            """INSERT INTO bot_state (key, value) VALUES ($1, $2)
                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
                WHERE bot_state.value <> EXCLUDED.value
                RETURNING key""",
-            day.isoformat(),
+            f"last_reminder:{gym_id}", day.isoformat(),
         )
         return claimed is not None
 
@@ -342,3 +504,7 @@ class Database:
                WHERE id = $1""",
             athlete_id,
         )
+
+
+class _AlreadyMember(Exception):
+    """Пользователь уже работает в зале — откатываем создание второго."""

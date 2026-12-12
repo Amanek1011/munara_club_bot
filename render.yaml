@@ -10,7 +10,7 @@ services:
     envVars:
       - key: TOKEN            # токен от @BotFather
         sync: false
-      - key: ADMIN_ID         # Telegram ID администраторов через запятую
+      - key: ADMIN_ID         # Telegram ID владельцев бота через запятую (старые данные → их зал)
         sync: false
       - key: DATABASE_URL     # строка подключения к PostgreSQL (например, Neon)
         sync: false

@@ -18,12 +18,9 @@ def _required(name: str) -> str:
 
 def _parse_admin_ids(raw: str) -> frozenset[int]:
     try:
-        ids = frozenset(int(x) for x in raw.replace(" ", "").split(",") if x)
+        return frozenset(int(x) for x in raw.replace(" ", "").split(",") if x)
     except ValueError:
         raise RuntimeError("ADMIN_ID должен быть числом или списком чисел через запятую")
-    if not ids:
-        raise RuntimeError("ADMIN_ID пуст")
-    return ids
 
 
 def _parse_time(raw: str) -> time:
@@ -47,7 +44,11 @@ def _parse_days(raw: str) -> frozenset[int]:
 @dataclass(frozen=True)
 class Config:
     token: str
+    # Владельцы бота (необязательно): получают уведомления о новых залах и команду /stats.
+    # При переходе со «старой» версии с одним залом они становятся владельцами этого зала.
     admin_ids: frozenset[int]
+    # 1 — любой пользователь Telegram может создать свой зал; 0 — только владельцы бота (ADMIN_ID)
+    open_registration: bool
 
     # Параметры подключения к PostgreSQL для asyncpg: либо {"dsn": DATABASE_URL}, либо user/password/…
     db_params: dict
@@ -60,9 +61,11 @@ class Config:
     web_port: int
 
     tz: ZoneInfo
+    # Настройки по умолчанию для новых залов (каждый зал потом меняет их у себя)
     reminder_time: time
     reminder_days: frozenset[int]
     currency: str
+    legacy_gym_name: str
 
 
 def _db_params() -> dict:
@@ -92,7 +95,8 @@ def load_config() -> Config:
 
     return Config(
         token=_required("TOKEN"),
-        admin_ids=_parse_admin_ids(_required("ADMIN_ID")),
+        admin_ids=_parse_admin_ids(os.getenv("ADMIN_ID", "")),
+        open_registration=os.getenv("OPEN_REGISTRATION", "1").strip().lower() in ("1", "true", "yes"),
         db_params=_db_params(),
         webapp_url=webapp_url,
         use_webhook=use_webhook,
@@ -103,6 +107,7 @@ def load_config() -> Config:
         reminder_time=_parse_time(os.getenv("REMINDER_TIME", "18:00")),
         reminder_days=_parse_days(os.getenv("REMINDER_DAYS", "0,2,4")),
         currency=os.getenv("CURRENCY", "сом"),
+        legacy_gym_name=os.getenv("GYM_NAME", "Мой зал"),
     )
 
 

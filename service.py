@@ -4,7 +4,7 @@
 """
 import calendar
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 
 from config import config
@@ -202,6 +202,48 @@ def clean_amount(value) -> Decimal | None:
     if not amount.is_finite() or amount < 0 or amount > Decimal("10000000"):
         raise ValidationError("Недопустимая сумма")
     return amount.quantize(Decimal("0.01"))
+
+
+MAX_GYM_LEN = 80
+WEEKDAYS = ("пн", "вт", "ср", "чт", "пт", "сб", "вс")
+
+
+def clean_gym_name(value) -> str:
+    if not isinstance(value, str) or not " ".join(value.split()):
+        raise ValidationError("Введите название зала")
+    name = " ".join(value.split())
+    if len(name) < 2:
+        raise ValidationError("Название зала слишком короткое")
+    if len(name) > MAX_GYM_LEN:
+        raise ValidationError(f"Название длиннее {MAX_GYM_LEN} символов")
+    return name
+
+
+def clean_currency(value) -> str:
+    cur = " ".join(str(value or "").split())
+    if not cur or len(cur) > 10:
+        raise ValidationError("Валюта — до 10 символов, например «сом»")
+    return cur
+
+
+def clean_time(value) -> time:
+    try:
+        hours, minutes = str(value).split(":")[:2]
+        return time(int(hours), int(minutes))
+    except (TypeError, ValueError):
+        raise ValidationError("Время напоминания — в формате ЧЧ:ММ")
+
+
+def clean_weekdays(value) -> list[int]:
+    if not isinstance(value, list):
+        raise ValidationError("Выберите дни напоминаний")
+    try:
+        days = sorted({int(d) for d in value})
+    except (TypeError, ValueError):
+        raise ValidationError("Некорректные дни напоминаний")
+    if any(not 0 <= d <= 6 for d in days):
+        raise ValidationError("Некорректные дни напоминаний")
+    return days  # пустой список — напоминания выключены
 
 
 # ---------- форматирование ----------
