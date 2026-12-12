@@ -58,7 +58,31 @@ h1 { font-size: 24px; font-weight: 700; margin: 8px 4px 2px; word-break: break-w
 .section-title .count { font-variant-numeric: tabular-nums; }
 #rows > .section-title:first-child { margin-top: 4px; }
 
+/* ---------- вкладки групп (как папки чатов в Telegram) ---------- */
+.group-tabs {
+  display: flex; gap: 4px; overflow-x: auto; margin: 0 -12px 6px; padding: 0 12px;
+  border-bottom: 1px solid var(--sep);
+  scrollbar-width: none; -webkit-overflow-scrolling: touch;
+}
+.group-tabs::-webkit-scrollbar { display: none; }
+.group-tab {
+  flex: none; padding: 10px 10px 9px; min-height: 44px; white-space: nowrap;
+  color: var(--hint); font-size: 15px; font-weight: 500;
+  border-bottom: 3px solid transparent; margin-bottom: -1px;
+}
+.group-tab span {
+  display: inline-block; min-width: 20px; padding: 0 6px; margin-left: 4px; border-radius: 10px;
+  font-size: 12px; line-height: 18px; text-align: center; font-variant-numeric: tabular-nums;
+  background: var(--sep); color: var(--hint);
+}
+.group-tab.active { color: var(--link); border-bottom-color: var(--link); }
+.group-tab.active span { background: var(--link); color: var(--accent-text); }
+.group-tab.edit { color: var(--link); font-weight: 400; }
+
 /* ---------- панель поиска и фильтров ---------- */
+.search-row { display: flex; gap: 8px; }
+.search-row .search { flex: 1; min-width: 0; }
+.picker.sort { flex: none; width: 150px; }
 .toolbar {
   position: sticky; top: 0; z-index: 5; background: var(--bg);
   margin: 0 -12px 8px; padding: 6px 12px 8px;
@@ -67,7 +91,6 @@ h1 { font-size: 24px; font-weight: 700; margin: 8px 4px 2px; word-break: break-w
   width: 100%; border: 0; border-radius: 10px; padding: 9px 12px; min-height: 40px;
   background: var(--card); outline: none; font-size: 16px; -webkit-appearance: none;
 }
-.pickers { display: flex; gap: 8px; margin-top: 8px; }
 .picker { position: relative; flex: 1; min-width: 0; }
 .picker select {
   width: 100%; appearance: none; -webkit-appearance: none; border: 0; outline: none;

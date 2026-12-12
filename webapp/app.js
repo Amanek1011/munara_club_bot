@@ -116,7 +116,11 @@ function groupOptions(selected) {
 }
 
 function haptic(type) {
-  try { tg && tg.HapticFeedback && tg.HapticFeedback.notificationOccurred(type); } catch (_) { /* не поддерживается */ }
+  try {
+    if (!tg || !tg.HapticFeedback) return;
+    if (type === "selection") tg.HapticFeedback.selectionChanged();
+    else tg.HapticFeedback.notificationOccurred(type);
+  } catch (_) { /* не поддерживается */ }
 }
 
 function confirmDialog(text) {
@@ -303,12 +307,14 @@ function athletesInGroup() {
 
 async function renderList() {
   const hasGroups = groups().length > 0;
-  const hasUngrouped = state.list.athletes.some((a) => a.group_id == null);
-  const groupChoices = [
-    ["all", "Все группы"],
-    ...groups().map((g) => [g.id, g.name]),
-    ...(hasUngrouped ? [["none", "Без группы"]] : []),
-  ];
+  const all = state.list.athletes;
+  const ungrouped = all.filter((a) => a.group_id == null).length;
+  // Вкладки групп с количеством людей: «Все 25 · Рукопашка 12 · Детская 13»
+  const tabs = hasGroups ? [
+    ["all", "Все", all.length],
+    ...groups().map((g) => [g.id, g.name, g.athletes]),
+    ...(ungrouped ? [["none", "Без группы", ungrouped]] : []),
+  ] : [];
 
   app.innerHTML = `
     <header class="page-head">
@@ -318,13 +324,17 @@ async function renderList() {
       </div>
       <div class="meta" id="subtitle"></div>
     </header>
+    <div class="group-tabs">
+      ${tabs.map(([key, label, n]) => `
+        <button class="group-tab ${String(state.group) === String(key) ? "active" : ""}" data-group="${key}">
+          ${esc(label)} <span>${n}</span></button>`).join("")}
+      <button class="group-tab edit" data-action="groups">${hasGroups ? "Изменить группы" : "+ Добавить группу"}</button>
+    </div>
     <div class="toolbar">
-      <input class="search" type="search" placeholder="Поиск" value="${esc(state.search)}" enterkeyhint="search">
-      <div class="pickers">
-        ${hasGroups ? `<label class="picker"><select data-pick="group">${groupChoices.map(([key, label]) =>
-          `<option value="${key}" ${String(state.group) === String(key) ? "selected" : ""}>${esc(label)}</option>`).join("")}
-        </select></label>` : ""}
-        <label class="picker"><select data-pick="sort">${SORTS.filter(([key]) => key !== "group" || hasGroups).map(([key, label]) =>
+      <div class="search-row">
+        <input class="search" type="search" placeholder="Поиск" value="${esc(state.search)}" enterkeyhint="search">
+        <label class="picker sort"><select data-pick="sort" aria-label="Сортировка">${SORTS
+          .filter(([key]) => key !== "group" || (hasGroups && state.group === "all")).map(([key, label]) =>
           `<option value="${key}" ${state.sort === key ? "selected" : ""}>${label}</option>`).join("")}
         </select></label>
       </div>
@@ -333,14 +343,18 @@ async function renderList() {
     <div id="rows"></div>
   `;
 
-  const groupPick = app.querySelector("[data-pick=group]");
-  if (groupPick) groupPick.onchange = () => {
-    const v = groupPick.value;
-    setGroup(v === "all" || v === "none" ? v : Number(v));
-    drawSummary();
-    drawRows();
-  };
+  app.querySelectorAll("[data-group]").forEach((el) => {
+    el.onclick = () => {
+      const key = el.dataset.group;
+      setGroup(key === "all" || key === "none" ? key : Number(key));
+      state.listScroll = 0;
+      renderList();  // перерисовываем целиком: меняется и набор сортировок
+      haptic("selection");
+    };
+  });
+  app.querySelector("[data-action=groups]").onclick = () => go("groups");
   const sortPick = app.querySelector("[data-pick=sort]");
+  if (sortPick.value !== state.sort) state.sort = sortPick.value;  // «По группам» скрыта внутри группы
   sortPick.onchange = () => {
     state.sort = sortPick.value;
     savePref("sort", state.sort);
@@ -351,6 +365,8 @@ async function renderList() {
   // Перерисовываем только список, чтобы поле поиска не теряло фокус
   search.oninput = () => { state.search = search.value; drawRows(); };
 
+  const active = app.querySelector(".group-tab.active");
+  if (active) active.scrollIntoView({ inline: "center", block: "nearest" });
   setMain("Добавить спортсмена", () => go("athleteForm"));
   drawSummary();
   drawRows();
