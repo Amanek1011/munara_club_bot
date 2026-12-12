@@ -89,14 +89,17 @@ def _amount(a: Decimal | None) -> float | None:
     return float(a) if a is not None else None
 
 
-def _next_period_start(last_payment: date | None, on: date) -> date:
-    """С какого дня начнётся период при нажатии «Оплатил»."""
-    return service.add_months(last_payment, service.PAID_MONTHS) if last_payment else on
+def _freeze_json(f: service.Freeze | None, on: date) -> dict | None:
+    if f is None:
+        return None
+    return {"id": f.id, "start": _iso(f.start), "end": _iso(f.end), "days": f.days(on),
+            "active": f.is_active(on)}
 
 
 def _athlete_json(row, on: date) -> dict:
-    st = service.payment_status(row["last_payment"], on)
-    next_start = _next_period_start(row["last_payment"], on)
+    st = service.payment_status(row["last_payment"], on, row["freezes"])
+    # С какого дня начнётся новый месяц при нажатии «Оплатил»
+    next_start = st.paid_until or on
     return {
         "id": row["id"],
         "full_name": row["full_name"],
@@ -107,6 +110,8 @@ def _athlete_json(row, on: date) -> dict:
         "paid_until": _iso(st.paid_until),
         "days_left": st.days_left,
         "status": st.code,
+        "freeze": _freeze_json(st.freeze, on),
+        "next_period_start": _iso(next_start),
         # «Оплатил» продлит оплату до этой даты
         "renew_until": _iso(service.add_months(next_start, service.PAID_MONTHS)),
     }
@@ -168,7 +173,7 @@ async def get_athlete(request: web.Request) -> web.Response:
         raise ApiError(404, "Спортсмен не найден")
     on = service.today()
     data = _athlete_json(row, on)
-    data["next_period_start"] = _iso(_next_period_start(row["last_payment"], on))
+    data["freezes"] = [_freeze_json(f, on) for f in row["freezes"]]
     data["last_amount"] = _amount(await db.last_amount(athlete_id))
     data["payments"] = [
         {
@@ -264,6 +269,34 @@ async def delete_payment(request: web.Request) -> web.Response:
     return web.json_response({"ok": True})
 
 
+# ---------- заморозки ----------
+async def create_freeze(request: web.Request) -> web.Response:
+    """Заморозить абонемент: {start, end} — end (день возвращения) можно не указывать."""
+    db = request.app[DB_KEY]
+    athlete_id = _int_param(request, "id")
+    body = await _json_body(request)
+    start = service.parse_date(body.get("start"), "дату начала заморозки")
+    end = service.parse_date(body.get("end"), "дату возвращения", required=False)
+    freeze_id = await db.add_freeze(athlete_id, start, end, service.today())
+    if freeze_id is None:
+        raise ApiError(404, "Спортсмен не найден")
+    log.info("Пользователь %s заморозил спортсмена %s: %s — %s", request["user"].id, athlete_id, start, end)
+    return web.json_response({"id": freeze_id}, status=201)
+
+
+async def stop_freeze(request: web.Request) -> web.Response:
+    """Разморозить сегодня."""
+    if await request.app[DB_KEY].stop_freeze(_int_param(request, "id"), service.today()) is None:
+        raise ApiError(404, "Заморозка не найдена")
+    return web.json_response({"ok": True})
+
+
+async def delete_freeze(request: web.Request) -> web.Response:
+    if await request.app[DB_KEY].delete_freeze(_int_param(request, "id")) is None:
+        raise ApiError(404, "Заморозка не найдена")
+    return web.json_response({"ok": True})
+
+
 # ---------- группы ----------
 async def list_groups(request: web.Request) -> web.Response:
     return web.json_response([_group_json(g) for g in await request.app[DB_KEY].list_groups()])
@@ -311,6 +344,9 @@ def create_app(db: Database) -> web.Application:
     app.router.add_post("/api/athletes/{id}/renew", renew_athlete)
     app.router.add_post("/api/athletes/{id}/payments", create_payment)
     app.router.add_delete("/api/payments/{id}", delete_payment)
+    app.router.add_post("/api/athletes/{id}/freezes", create_freeze)
+    app.router.add_post("/api/freezes/{id}/stop", stop_freeze)
+    app.router.add_delete("/api/freezes/{id}", delete_freeze)
     app.router.add_get("/api/groups", list_groups)
     app.router.add_post("/api/groups", create_group)
     app.router.add_put("/api/groups/{id}", rename_group)

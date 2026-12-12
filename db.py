@@ -5,14 +5,16 @@ ID спортсменов стабильны и никогда не перену
   * paid_on      — когда деньги фактически внесены (для дохода за месяц);
   * period_start — с какого дня начинается оплаченный месяц.
 Поле athletes.last_payment — кэш MAX(period_start), его всегда пересчитывает
-_sync_last_payment() в той же транзакции. Срок «оплачено до» = last_payment + 1 месяц.
+_sync_last_payment() в той же транзакции. Срок «оплачено до» = last_payment + 1 месяц
++ дни заморозок этого месяца (таблица freezes, расчёт в service.paid_until).
 """
 from datetime import date
 from decimal import Decimal
 
 import asyncpg
 
-from service import PAID_MONTHS, add_months
+import service
+from service import Freeze
 
 SCHEMA = """
 -- Группы. Таблица могла остаться от прошлой версии бота — приводим её к нужному виду
@@ -52,6 +54,16 @@ ALTER TABLE payments ADD COLUMN IF NOT EXISTS period_start DATE;
 UPDATE payments SET period_start = paid_on WHERE period_start IS NULL;
 ALTER TABLE payments ALTER COLUMN period_start SET NOT NULL;
 CREATE INDEX IF NOT EXISTS payments_period_idx ON payments (athlete_id, period_start DESC);
+
+-- Заморозки абонемента: end_date — день возвращения (не включительно), NULL — «до возвращения»
+CREATE TABLE IF NOT EXISTS freezes (
+    id         SERIAL PRIMARY KEY,
+    athlete_id INTEGER NOT NULL REFERENCES athletes(id) ON DELETE CASCADE,
+    start_date DATE NOT NULL,
+    end_date   DATE CHECK (end_date IS NULL OR end_date > start_date),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS freezes_athlete_idx ON freezes (athlete_id, start_date);
 
 -- Служебные значения бота (например, дата последнего напоминания)
 CREATE TABLE IF NOT EXISTS bot_state (
@@ -130,11 +142,33 @@ class Database:
         return result != "DELETE 0"
 
     # ---------- спортсмены ----------
-    async def list_athletes(self) -> list[asyncpg.Record]:
-        return await self.pool.fetch(f"SELECT {ATHLETE_COLUMNS} ORDER BY a.full_name, a.id")
+    async def list_athletes(self) -> list[dict]:
+        """Спортсмены с заморозками текущего периода (ключ 'freezes')."""
+        rows = await self.pool.fetch(f"SELECT {ATHLETE_COLUMNS} ORDER BY a.full_name, a.id")
+        freezes = await self._current_freezes(self.pool)
+        return [{**r, "freezes": freezes.get(r["id"], [])} for r in rows]
 
-    async def get_athlete(self, athlete_id: int) -> asyncpg.Record | None:
-        return await self.pool.fetchrow(f"SELECT {ATHLETE_COLUMNS} WHERE a.id = $1", athlete_id)
+    async def get_athlete(self, athlete_id: int) -> dict | None:
+        row = await self.pool.fetchrow(f"SELECT {ATHLETE_COLUMNS} WHERE a.id = $1", athlete_id)
+        if row is None:
+            return None
+        freezes = await self._current_freezes(self.pool, athlete_id)
+        return {**row, "freezes": freezes.get(athlete_id, [])}
+
+    @staticmethod
+    async def _current_freezes(conn, athlete_id: int | None = None) -> dict[int, list[Freeze]]:
+        """Заморозки, начатые в текущем оплаченном периоде (start_date >= last_payment)."""
+        rows = await conn.fetch(
+            """SELECT f.id, f.athlete_id, f.start_date, f.end_date
+               FROM freezes f JOIN athletes a ON a.id = f.athlete_id
+               WHERE f.start_date >= a.last_payment AND ($1::int IS NULL OR f.athlete_id = $1)
+               ORDER BY f.start_date""",
+            athlete_id,
+        )
+        result: dict[int, list[Freeze]] = {}
+        for r in rows:
+            result.setdefault(r["athlete_id"], []).append(Freeze(r["id"], r["start_date"], r["end_date"]))
+        return result
 
     async def add_athlete(
         self,
@@ -211,7 +245,14 @@ class Database:
             if row is None:
                 return None
             last = row["last_payment"]
-            period_start = add_months(last, PAID_MONTHS) if last else today
+            if last is None:
+                period_start = today
+            else:
+                freezes = (await self._current_freezes(conn, athlete_id)).get(athlete_id, [])
+                if any(f.is_active(today) for f in freezes):
+                    raise service.ValidationError("Абонемент заморожен — сначала разморозьте его")
+                # Новый месяц начинается там, где кончился прошлый (с учётом заморозок)
+                period_start = service.paid_until(last, freezes, today)
             payment_id = await conn.fetchval(
                 """INSERT INTO payments (athlete_id, paid_on, period_start, amount)
                    VALUES ($1, $2, $3, $4) RETURNING id""",
@@ -236,6 +277,41 @@ class Database:
             if athlete_id is not None:
                 await self._sync_last_payment(conn, athlete_id)
         return athlete_id
+
+    # ---------- заморозки ----------
+    async def add_freeze(self, athlete_id: int, start: date, end: date | None, today: date) -> int | None:
+        """Добавляет заморозку. None — спортсмена нет; ValidationError — заморозить нельзя."""
+        async with self.pool.acquire() as conn, conn.transaction():
+            row = await conn.fetchrow(
+                "SELECT last_payment FROM athletes WHERE id = $1 FOR UPDATE", athlete_id
+            )
+            if row is None:
+                return None
+            freezes = (await self._current_freezes(conn, athlete_id)).get(athlete_id, [])
+            service.check_new_freeze(start, end, row["last_payment"], freezes, today)
+            return await conn.fetchval(
+                "INSERT INTO freezes (athlete_id, start_date, end_date) VALUES ($1, $2, $3) RETURNING id",
+                athlete_id, start, end,
+            )
+
+    async def stop_freeze(self, freeze_id: int, today: date) -> int | None:
+        """«Разморозить»: заморозка заканчивается сегодня. Если она ещё не началась — удаляется.
+        Возвращает athlete_id или None, если заморозки нет."""
+        async with self.pool.acquire() as conn, conn.transaction():
+            f = await conn.fetchrow(
+                "SELECT athlete_id, start_date, end_date FROM freezes WHERE id = $1 FOR UPDATE", freeze_id
+            )
+            if f is None:
+                return None
+            if f["start_date"] >= today:
+                await conn.execute("DELETE FROM freezes WHERE id = $1", freeze_id)
+            elif f["end_date"] is None or f["end_date"] > today:
+                await conn.execute("UPDATE freezes SET end_date = $1 WHERE id = $2", today, freeze_id)
+            return f["athlete_id"]
+
+    async def delete_freeze(self, freeze_id: int) -> int | None:
+        """Удаляет заморозку целиком (если её добавили по ошибке)."""
+        return await self.pool.fetchval("DELETE FROM freezes WHERE id = $1 RETURNING athlete_id", freeze_id)
 
     async def month_income(self, first_day: date, last_day: date) -> Decimal:
         return await self.pool.fetchval(

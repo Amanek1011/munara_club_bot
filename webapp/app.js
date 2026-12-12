@@ -4,20 +4,27 @@ const tg = window.Telegram && window.Telegram.WebApp;
 const inTelegramClient = tg && tg.platform && tg.platform !== "unknown";
 const app = document.getElementById("app");
 
-const STATUS_ORDER = { overdue: 0, soon: 1, none: 2, ok: 3 };
-const FILTERS = [
-  { key: "all", label: "Все" },
-  { key: "overdue", label: "Просрочено" },
-  { key: "soon", label: "Скоро" },
-  { key: "ok", label: "Оплачено" },
+const STATUS = {
+  overdue: { label: "Должники", order: 0 },
+  soon:    { label: "Скоро", order: 1 },
+  none:    { label: "Без оплаты", order: 2 },
+  frozen:  { label: "Заморожены", order: 3 },
+  ok:      { label: "Оплачены", order: 4 },
+};
+const SORTS = [
+  ["name", "По алфавиту"],
+  ["group", "По группам"],
+  ["status", "Сначала должники"],
 ];
+const MONTHS_IN = ["январе", "феврале", "марте", "апреле", "мае", "июне", "июле",
+  "августе", "сентябре", "октябре", "ноябре", "декабре"];
 
 const state = {
   stack: [],          // история экранов: [{ view, params }]
   list: null,         // ответ /api/athletes
   filter: "all",      // фильтр по статусу
   group: loadPref("group", "all"),  // "all" | "none" | id группы
-  sort: loadPref("sort", "name"),   // "name" — по алфавиту, "status" — сначала должники
+  sort: loadPref("sort", "name"),
   search: "",
   listScroll: 0,
 };
@@ -42,6 +49,12 @@ function fmtDate(iso) {
   return `${d}.${m}.${y}`;
 }
 
+const pad = (n) => String(n).padStart(2, "0");
+const toUtc = (iso) => { const [y, m, d] = iso.split("-").map(Number); return Date.UTC(y, m - 1, d); };
+const fromUtc = (ms) => { const t = new Date(ms); return `${t.getUTCFullYear()}-${pad(t.getUTCMonth() + 1)}-${pad(t.getUTCDate())}`; };
+const daysBetween = (a, b) => Math.round((toUtc(b) - toUtc(a)) / 864e5);
+const addDays = (iso, n) => fromUtc(toUtc(iso) + n * 864e5);
+
 // Та же логика, что на сервере: 31.01 + 1 месяц = 28.02
 function addMonths(iso, months) {
   const [y, m, d] = iso.split("-").map(Number);
@@ -49,7 +62,6 @@ function addMonths(iso, months) {
   const year = y + Math.floor(idx / 12);
   const month = ((idx % 12) + 12) % 12 + 1;
   const lastDay = new Date(year, month, 0).getDate();
-  const pad = (n) => String(n).padStart(2, "0");
   return `${year}-${pad(month)}-${pad(Math.min(d, lastDay))}`;
 }
 
@@ -66,6 +78,7 @@ function plural(n, one, few, many) {
   return many;
 }
 const days = (n) => `${n} ${plural(n, "день", "дня", "дней")}`;
+const people = (n) => `${n} ${plural(n, "спортсмен", "спортсмена", "спортсменов")}`;
 
 function age(birthIso, todayIso) {
   if (!birthIso) return null;
@@ -79,8 +92,13 @@ function statusText(a) {
     case "overdue": return `Просрочено на ${days(-a.days_left)}`;
     case "soon": return a.days_left === 0 ? "Сегодня последний день" : `Осталось ${days(a.days_left)}`;
     case "ok": return `Оплачено до ${fmtDate(a.paid_until)}`;
-    default: return "Нет ни одной оплаты";
+    case "frozen": return a.freeze.end ? `Заморожен до ${fmtDate(a.freeze.end)}` : `Заморожен с ${fmtDate(a.freeze.start)}`;
+    default: return "Нет оплат";
   }
+}
+
+function freezeRange(f) {
+  return `${fmtDate(f.start)} — ${f.end ? fmtDate(f.end) : "без даты"}`;
 }
 
 function todayIso() {
@@ -120,6 +138,44 @@ function toast(text, action) {
   el.hidden = false;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { el.hidden = true; }, action ? 6000 : 2500);
+}
+
+// ---------- главная кнопка экрана ----------
+// В Telegram — нативная кнопка внизу (MainButton), в браузере — своя панель.
+const bottombar = document.getElementById("bottombar");
+const mainBtnEl = document.getElementById("mainbtn");
+let mainAction = null;
+let mainBusy = false;
+
+function onMainClick() {
+  if (mainAction && !mainBusy) mainAction();
+}
+
+function setMain(text, action) {
+  mainAction = text ? action : null;
+  if (inTelegramClient) {
+    if (text) tg.MainButton.setParams({ text, is_visible: true, is_active: true });
+    else tg.MainButton.hide();
+  } else {
+    mainBtnEl.textContent = text || "";
+    bottombar.hidden = !text;
+  }
+  document.body.classList.toggle("has-main", Boolean(text));
+}
+
+function setMainBusy(busy) {
+  mainBusy = busy;
+  if (inTelegramClient) {
+    if (busy) { tg.MainButton.showProgress(false); tg.MainButton.disable(); }
+    else { tg.MainButton.hideProgress(); tg.MainButton.enable(); }
+  } else {
+    mainBtnEl.disabled = busy;
+  }
+}
+
+async function runMain(action) {
+  setMainBusy(true);
+  try { await action(); } finally { setMainBusy(false); }
 }
 
 // ---------- API ----------
@@ -199,12 +255,14 @@ const VIEWS = {
   detail: (p) => renderDetail(p.id),
   athleteForm: (p) => renderAthleteForm(p.id),
   payForm: (p) => renderPayForm(p.id),
+  freezeForm: (p) => renderFreezeForm(p.id),
   groups: () => renderGroups(),
   groupForm: (p) => renderGroupForm(p.id),
 };
 
 async function render() {
   updateBackButton();
+  setMain(null);
   const { view, params } = state.stack[state.stack.length - 1];
   try {
     if (!state.list) await loadList();
@@ -222,7 +280,8 @@ async function refresh() {
 
 function showError(e) {
   if (e instanceof AuthError) {
-    app.innerHTML = `<div class="empty">⛔ ${esc(e.message)}</div>`;
+    app.innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+    setMain(null);
     if (inTelegramClient) tg.BackButton.hide();
     return;
   }
@@ -240,61 +299,56 @@ function athletesInGroup() {
 }
 
 async function renderList() {
-  const { month_income } = state.list;
+  const hasGroups = groups().length > 0;
   const hasUngrouped = state.list.athletes.some((a) => a.group_id == null);
-  const groupTabs = groups().length ? [
-    { key: "all", label: "Все группы" },
-    ...groups().map((g) => ({ key: g.id, label: g.name })),
-    ...(hasUngrouped ? [{ key: "none", label: "Без группы" }] : []),
-  ] : [];
+  const groupChoices = [
+    ["all", "Все группы"],
+    ...groups().map((g) => [g.id, g.name]),
+    ...(hasUngrouped ? [["none", "Без группы"]] : []),
+  ];
 
   app.innerHTML = `
-    <div class="groups-bar">
-      <div class="tabs">${groupTabs.map((t) => `
-        <button class="tab ${state.group === t.key ? "active" : ""}" data-group="${t.key}">${esc(t.label)}</button>`).join("")}
+    <header class="page-head">
+      <div class="head-row">
+        <h1>Спортсмены</h1>
+        <button class="link" data-action="groups">Группы</button>
       </div>
-      <button class="tab manage" data-action="groups">${groups().length ? "⚙️" : "＋ Группы"}</button>
-    </div>
-    <div class="summary" id="summary"></div>
-    ${month_income ? `<div class="income">Получено в этом месяце: <b>${fmtMoney(month_income)}</b></div>` : ""}
-    <input class="search" type="search" placeholder="Поиск по имени" value="${esc(state.search)}">
-    <div class="sort-bar">
-      <span>Сортировка:</span>
-      <div class="segmented">
-        ${[["name", "А–Я"], ["group", "По группам"], ["status", "Должники"]].map(([key, label]) =>
-          `<button data-sort="${key}" class="${state.sort === key ? "active" : ""}">${label}</button>`).join("")}
+      <div class="meta" id="subtitle"></div>
+    </header>
+    <div class="toolbar">
+      <input class="search" type="search" placeholder="Поиск" value="${esc(state.search)}" enterkeyhint="search">
+      <div class="pickers">
+        ${hasGroups ? `<label class="picker"><select data-pick="group">${groupChoices.map(([key, label]) =>
+          `<option value="${key}" ${String(state.group) === String(key) ? "selected" : ""}>${esc(label)}</option>`).join("")}
+        </select></label>` : ""}
+        <label class="picker"><select data-pick="sort">${SORTS.filter(([key]) => key !== "group" || hasGroups).map(([key, label]) =>
+          `<option value="${key}" ${state.sort === key ? "selected" : ""}>${label}</option>`).join("")}
+        </select></label>
       </div>
+      <div class="filters" id="filters"></div>
     </div>
     <div id="rows"></div>
-    <button class="btn fab" data-action="add">＋ Добавить спортсмена</button>
   `;
 
-  app.querySelectorAll("[data-sort]").forEach((el) => {
-    el.onclick = () => {
-      state.sort = el.dataset.sort;
-      savePref("sort", state.sort);
-      app.querySelectorAll("[data-sort]").forEach((b) => b.classList.toggle("active", b === el));
-      drawRows();
-    };
-  });
-
-  app.querySelectorAll("[data-group]").forEach((el) => {
-    el.onclick = () => {
-      const key = el.dataset.group;
-      setGroup(key === "all" || key === "none" ? key : Number(key));
-      app.querySelectorAll("[data-group]").forEach((t) => t.classList.toggle("active", t === el));
-      drawSummary();
-      drawRows();
-    };
-  });
+  const groupPick = app.querySelector("[data-pick=group]");
+  if (groupPick) groupPick.onchange = () => {
+    const v = groupPick.value;
+    setGroup(v === "all" || v === "none" ? v : Number(v));
+    drawSummary();
+    drawRows();
+  };
+  const sortPick = app.querySelector("[data-pick=sort]");
+  sortPick.onchange = () => {
+    state.sort = sortPick.value;
+    savePref("sort", state.sort);
+    drawRows();
+  };
   app.querySelector("[data-action=groups]").onclick = () => go("groups");
-  app.querySelector("[data-action=add]").onclick = () => go("athleteForm");
   const search = app.querySelector(".search");
   // Перерисовываем только список, чтобы поле поиска не теряло фокус
   search.oninput = () => { state.search = search.value; drawRows(); };
 
-  const active = app.querySelector(".tab.active");
-  if (active) active.scrollIntoView({ inline: "center", block: "nearest" });
+  setMain("Добавить спортсмена", () => go("athleteForm"));
   drawSummary();
   drawRows();
   window.scrollTo(0, state.listScroll);
@@ -302,19 +356,26 @@ async function renderList() {
 
 function drawSummary() {
   const list = athletesInGroup();
+  const income = state.list.month_income;
+  const month = MONTHS_IN[Number(todayIso().slice(5, 7)) - 1];
+  document.getElementById("subtitle").textContent =
+    people(list.length) + (income ? ` · в ${month} получено ${fmtMoney(income)}` : "");
+
   const count = (key) => key === "all" ? list.length : list.filter((a) => a.status === key).length;
-  const el = document.getElementById("summary");
-  el.innerHTML = FILTERS.map((f) => `
-    <button class="chip ${f.key} ${state.filter === f.key ? "active" : ""}" data-filter="${f.key}">
-      <b>${count(f.key)}</b><span>${f.label}</span>
+  const keys = ["all", "overdue", "soon", "ok", "frozen", "none"]
+    .filter((key) => key === "all" || key === state.filter || count(key) > 0);
+  const el = document.getElementById("filters");
+  el.innerHTML = keys.map((key) => `
+    <button class="filter ${key} ${state.filter === key ? "active" : ""}" data-filter="${key}">
+      ${key === "all" ? "Все" : STATUS[key].label} <b>${count(key)}</b>
     </button>`).join("");
-  el.querySelectorAll("[data-filter]").forEach((chip) => {
-    chip.onclick = () => { state.filter = chip.dataset.filter; drawSummary(); drawRows(); };
+  el.querySelectorAll("[data-filter]").forEach((btn) => {
+    btn.onclick = () => { state.filter = btn.dataset.filter; drawSummary(); drawRows(); };
   });
 }
 
 const byName = (a, b) => a.full_name.localeCompare(b.full_name, "ru", { sensitivity: "base" });
-const byStatus = (a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status]
+const byStatus = (a, b) => STATUS[a.status].order - STATUS[b.status].order
   || (a.status === "overdue" ? a.days_left - b.days_left : 0)
   || byName(a, b);
 
@@ -322,13 +383,11 @@ function rowHtml(a, num, showGroup) {
   return `
       <button class="row" data-id="${a.id}">
         <span class="num">${num}</span>
-        <span class="dot ${a.status}"></span>
         <span class="row-main">
-          <div class="row-name">${esc(a.full_name)}</div>
-          <div class="row-sub ${a.status}">${statusText(a)}</div>
-          ${showGroup ? `<div class="row-group">👥 ${a.group_name ? esc(a.group_name) : "Без группы"}</div>` : ""}
+          <span class="row-name">${esc(a.full_name)}</span>
+          <span class="row-sub st-${a.status}">${statusText(a)}</span>
+          ${showGroup ? `<span class="row-group">${a.group_name ? esc(a.group_name) : "Без группы"}</span>` : ""}
         </span>
-        <span class="chev">›</span>
       </button>`;
 }
 
@@ -355,15 +414,15 @@ function drawRows() {
   const rows = document.getElementById("rows");
   if (!visible.length) {
     rows.innerHTML = `<div class="empty">${state.list.athletes.length
-      ? "Никого не найдено" : "Список пуст — добавьте первого спортсмена"}</div>`;
-  } else if (state.sort === "group") {
+      ? "Никого не найдено" : "Пока никого нет. Добавьте первого спортсмена."}</div>`;
+  } else if (state.sort === "group" && groups().length) {
     // Заголовок с названием группы, нумерация внутри каждой группы своя
     rows.innerHTML = splitByGroup(visible).map((block) => `
-      <div class="group-title">${esc(block.name)} <span>${block.items.length}</span></div>
+      <div class="section-title">${esc(block.name)} <span class="count">${block.items.length}</span></div>
       <div class="list">${block.items.map((a, i) => rowHtml(a, i + 1, false)).join("")}</div>`).join("");
   } else {
-    // Номер — позиция в текущем списке (с учётом группы, фильтра и сортировки)
-    const showGroup = groups().length > 0;
+    // Группу показываем, только когда смотрим все группы сразу
+    const showGroup = groups().length > 0 && state.group === "all";
     rows.innerHTML = `<div class="list">${visible.map((a, i) => rowHtml(a, i + 1, showGroup)).join("")}</div>`;
   }
 
@@ -377,69 +436,105 @@ async function renderDetail(id) {
   const a = await api("GET", `/api/athletes/${id}`);
   const years = age(a.birth_date, todayIso());
   const meta = [
-    a.group_name ? `👥 ${esc(a.group_name)}` : null,
-    a.birth_date ? `${fmtDate(a.birth_date)} · ${years} ${plural(years, "год", "года", "лет")}` : null,
-  ].filter(Boolean).join(" · ") || "Дата рождения не указана";
+    a.group_name ? esc(a.group_name) : "Без группы",
+    a.birth_date ? `${years} ${plural(years, "год", "года", "лет")}, ${fmtDate(a.birth_date)}` : null,
+  ].filter(Boolean).join(" · ");
+  const frozen = a.status === "frozen";
+  const upcoming = a.freeze && !a.freeze.active ? a.freeze : null;
+
+  const info = [
+    ["Статус", `<span class="st-${a.status}">${statusText(a)}</span>`],
+    a.paid_until && a.status !== "ok" ? ["Оплачено до", fmtDate(a.paid_until) + (frozen && !a.freeze.end
+      ? `<div class="sub">сдвигается, пока заморожен</div>` : "")] : null,
+    a.freeze ? [frozen ? "Заморозка" : "Заморозка с", frozen
+      ? `${freezeRange(a.freeze)}<div class="sub">${days(a.freeze.days)} ${a.freeze.end ? "" : "на сегодня"}</div>`
+      : freezeRange(a.freeze)] : null,
+    a.last_amount != null ? ["Сумма", fmtMoney(a.last_amount)] : null,
+  ].filter(Boolean);
+
+  const actions = [
+    ["pay-other", "Оплата за другой период"],
+    (a.status === "ok" || a.status === "soon") ? (upcoming ? ["cancel-freeze", "Отменить заморозку"] : ["freeze", "Заморозить абонемент"]) : null,
+    ["edit", "Изменить данные"],
+  ].filter(Boolean);
 
   app.innerHTML = `
     ${backLink()}
     <h1>${esc(a.full_name)}</h1>
     <div class="meta">${meta}</div>
 
-    <div class="status-card ${a.status}">
-      <div class="status-title">${statusText(a)}</div>
-      ${a.paid_until && a.status !== "ok" ? `<div class="row-sub">Оплачено до ${fmtDate(a.paid_until)}</div>` : ""}
+    <div class="list info">${info.map(([k, v]) => `
+      <div class="info-row"><span class="key">${k}</span><span class="val">${v}</span></div>`).join("")}
     </div>
 
-    <button class="btn btn-renew" data-action="renew">
-      <span>✅ Оплатил</span>
-      <small>продлить до ${fmtDate(a.renew_until)}${a.last_amount != null ? ` · ${fmtMoney(a.last_amount)}` : ""}</small>
-    </button>
-    <button class="btn secondary" data-action="pay-other">📅 Другая дата или сумма</button>
+    <div class="list">${actions.map(([key, label]) => `
+      <button class="action" data-action="${key}">${label}</button>`).join("")}
+    </div>
+
+    ${a.freezes.length ? `
+    <div class="section-title">Заморозки в этом месяце</div>
+    <div class="list">${a.freezes.map((f) => `
+      <div class="line">
+        <span class="grow">${freezeRange(f)}<div class="sub">${days(f.days)}</div></span>
+        <button class="remove" data-freeze="${f.id}" aria-label="Удалить заморозку">Удалить</button>
+      </div>`).join("")}</div>` : ""}
 
     <div class="section-title">История оплат</div>
     ${a.payments.length ? `<div class="list">${a.payments.map((p) => `
-      <div class="pay-row">
+      <div class="line">
         <span class="grow">
           ${fmtDate(p.period_start)} — ${fmtDate(p.period_end)}
-          ${p.paid_on !== p.period_start ? `<div class="row-sub">внесено ${fmtDate(p.paid_on)}</div>` : ""}
+          ${p.paid_on !== p.period_start ? `<div class="sub">внесено ${fmtDate(p.paid_on)}</div>` : ""}
         </span>
         ${p.amount != null ? `<span class="amount">${fmtMoney(p.amount)}</span>` : ""}
-        <button class="icon-btn" data-payment="${p.id}" data-period="${p.period_start}" aria-label="Удалить оплату">✕</button>
+        <button class="remove" data-payment="${p.id}" data-period="${p.period_start}" aria-label="Удалить оплату">✕</button>
       </div>`).join("")}</div>`
-      : `<div class="empty" style="padding:16px">Оплат пока нет</div>`}
+      : `<div class="list"><div class="line hint-line">Оплат пока нет</div></div>`}
 
-    <div class="actions">
-      <button class="btn secondary" data-action="edit">✏️ Изменить</button>
-      <button class="btn danger" data-action="delete">🗑 Удалить</button>
+    <div class="list danger-zone">
+      <button class="action danger" data-action="delete">Удалить спортсмена</button>
     </div>
   `;
 
   bindBack();
-  const renewBtn = app.querySelector("[data-action=renew]");
-  renewBtn.onclick = async () => {
-    renewBtn.disabled = true;
-    try {
-      const res = await api("POST", `/api/athletes/${id}/renew`, {});
-      haptic("success");
-      await refresh();
-      toast(`Оплачено до ${fmtDate(res.paid_until)}`, {
-        label: "Отменить",
-        run: async () => {
-          try { await api("DELETE", `/api/payments/${res.id}`); await refresh(); toast("Отменено"); }
-          catch (e) { showError(e); }
-        },
-      });
-    } catch (e) {
-      renewBtn.disabled = false;
-      showError(e);
-    }
-  };
-  app.querySelector("[data-action=pay-other]").onclick = () => go("payForm", {
+  if (frozen) {
+    setMain("Разморозить", () => runMain(async () => {
+      try {
+        await api("POST", `/api/freezes/${a.freeze.id}/stop`);
+        haptic("success");
+        await refresh();
+        toast("Абонемент разморожен");
+      } catch (e) { showError(e); }
+    }));
+  } else {
+    setMain(`Оплатил · до ${fmtDate(a.renew_until)}`, () => runMain(async () => {
+      try {
+        const res = await api("POST", `/api/athletes/${id}/renew`, {});
+        haptic("success");
+        await refresh();
+        toast(`Оплачено до ${fmtDate(res.paid_until)}`, {
+          label: "Отменить",
+          run: async () => {
+            try { await api("DELETE", `/api/payments/${res.id}`); await refresh(); toast("Отменено"); }
+            catch (e) { showError(e); }
+          },
+        });
+      } catch (e) { showError(e); }
+    }));
+  }
+
+  const on = (key, fn) => { const el = app.querySelector(`[data-action=${key}]`); if (el) el.onclick = fn; };
+  on("pay-other", () => go("payForm", {
     id, name: a.full_name, nextStart: a.next_period_start, lastAmount: a.last_amount,
+  }));
+  on("freeze", () => go("freezeForm", { id }));
+  on("cancel-freeze", async () => {
+    if (!await confirmDialog(`Отменить заморозку ${freezeRange(upcoming)}?`)) return;
+    try { await api("DELETE", `/api/freezes/${upcoming.id}`); haptic("success"); await refresh(); }
+    catch (e) { showError(e); }
   });
-  app.querySelector("[data-action=edit]").onclick = () => go("athleteForm", { id });
-  app.querySelector("[data-action=delete]").onclick = async () => {
+  on("edit", () => go("athleteForm", { id }));
+  on("delete", async () => {
     if (!await confirmDialog(`Удалить «${a.full_name}» вместе с историей оплат? Это нельзя отменить.`)) return;
     try {
       await api("DELETE", `/api/athletes/${id}`);
@@ -449,7 +544,7 @@ async function renderDetail(id) {
       await render();
       toast("Спортсмен удалён");
     } catch (e) { showError(e); }
-  };
+  });
   app.querySelectorAll("[data-payment]").forEach((el) => {
     el.onclick = async () => {
       if (!await confirmDialog(`Удалить оплату за период с ${fmtDate(el.dataset.period)}?`)) return;
@@ -460,7 +555,41 @@ async function renderDetail(id) {
       } catch (e) { showError(e); }
     };
   });
+  app.querySelectorAll("[data-freeze]").forEach((el) => {
+    el.onclick = async () => {
+      if (!await confirmDialog("Удалить заморозку? Дни заморозки перестанут продлевать абонемент.")) return;
+      try {
+        await api("DELETE", `/api/freezes/${el.dataset.freeze}`);
+        haptic("success");
+        await refresh();
+      } catch (e) { showError(e); }
+    };
+  });
 }
+
+// ---------- формы: общее ----------
+// Форма отправляется главной кнопкой; скрытая submit-кнопка нужна, чтобы работал Enter
+function bindForm(form, label, action) {
+  setMain(label, () => form.requestSubmit ? form.requestSubmit() : form.onsubmit(new Event("submit")));
+  form.onsubmit = async (ev) => {
+    ev.preventDefault();
+    if (mainBusy) return;
+    const err = form.querySelector(".error");
+    err.hidden = true;
+    await runMain(async () => {
+      try {
+        await action();
+      } catch (e) {
+        if (e instanceof AuthError) return showError(e);
+        err.textContent = e.message;
+        err.hidden = false;
+        haptic("error");
+      }
+    });
+  };
+}
+
+const formTail = `<div class="error" hidden></div><button type="submit" class="visually-hidden" tabindex="-1">OK</button>`;
 
 // ---------- экран: добавить / изменить спортсмена ----------
 async function renderAthleteForm(id) {
@@ -472,7 +601,6 @@ async function renderAthleteForm(id) {
   app.innerHTML = `
     ${backLink()}
     <h1>${editing ? "Изменить данные" : "Новый спортсмен"}</h1>
-    <div class="meta"></div>
     <form novalidate>
       <div class="form">
         <label class="field"><span>ФИО</span>
@@ -484,22 +612,20 @@ async function renderAthleteForm(id) {
       </div>
       ${editing ? "" : `
       <div class="form">
-        <label class="field"><span>Дата первой оплаты (необязательно)</span>
+        <label class="field"><span>Первая оплата</span>
           <input name="paid_on" type="date" min="2000-01-01" max="${today}" value="${today}"></label>
-        <label class="field"><span>Сумма (необязательно)</span>
-          <input name="amount" type="text" inputmode="decimal" placeholder="0"></label>
+        <label class="field"><span>Сумма</span>
+          <input name="amount" type="text" inputmode="decimal" placeholder="Не указана"></label>
       </div>
-      <div class="hint">Очистите дату, если спортсмен ещё не платил.</div>`}
-      <div class="error" hidden></div>
-      <button class="btn" type="submit">${editing ? "Сохранить" : "Добавить"}</button>
+      <div class="hint">Если спортсмен ещё не платил, очистите дату.</div>`}
+      ${formTail}
     </form>
   `;
 
   bindBack();
   const form = app.querySelector("form");
   if (!editing) form.full_name.focus();
-  form.onsubmit = async (ev) => {
-    ev.preventDefault();
+  bindForm(form, editing ? "Сохранить" : "Добавить", async () => {
     const body = {
       full_name: form.full_name.value,
       birth_date: form.birth_date.value || null,
@@ -509,19 +635,17 @@ async function renderAthleteForm(id) {
       body.paid_on = form.paid_on.value || null;
       body.amount = form.amount.value || null;
     }
-    await submitForm(form, async () => {
-      if (editing) {
-        await api("PUT", `/api/athletes/${id}`, body);
-        state.list = null;
-        back();
-      } else {
-        const res = await api("POST", "/api/athletes", body);
-        state.list = null;
-        replaceWith("detail", { id: res.id });
-      }
-      haptic("success");
-    });
-  };
+    if (editing) {
+      await api("PUT", `/api/athletes/${id}`, body);
+      state.list = null;
+      back();
+    } else {
+      const res = await api("POST", "/api/athletes", body);
+      state.list = null;
+      replaceWith("detail", { id: res.id });
+    }
+    haptic("success");
+  });
 }
 
 // ---------- экран: оплата с выбором периода ----------
@@ -531,18 +655,17 @@ async function renderPayForm(id) {
 
   app.innerHTML = `
     ${backLink()}
-    <h1>Отметить оплату</h1>
+    <h1>Оплата</h1>
     <div class="meta">${esc(name)}</div>
     <form novalidate>
       <div class="form">
-        <label class="field"><span>Оплаченный месяц начинается с</span>
+        <label class="field"><span>Месяц начинается с</span>
           <input name="period_start" type="date" min="2000-01-01" max="${maxStart}" value="${nextStart}" required></label>
-        <label class="field"><span>Сумма (необязательно)</span>
-          <input name="amount" type="text" inputmode="decimal" placeholder="0" value="${lastAmount ?? ""}"></label>
+        <label class="field"><span>Сумма</span>
+          <input name="amount" type="text" inputmode="decimal" placeholder="Не указана" value="${lastAmount ?? ""}"></label>
       </div>
       <div class="hint" id="until"></div>
-      <div class="error" hidden></div>
-      <button class="btn" type="submit">Сохранить оплату</button>
+      ${formTail}
     </form>
   `;
 
@@ -551,25 +674,84 @@ async function renderPayForm(id) {
   const until = document.getElementById("until");
   const updateUntil = () => {
     until.textContent = form.period_start.value
-      ? `Будет оплачено до ${fmtDate(addMonths(form.period_start.value, 1))}. Измените дату, если спортсмен возвращается после перерыва.`
+      ? `Будет оплачено до ${fmtDate(addMonths(form.period_start.value, 1))}. Меняйте дату, если спортсмен вернулся после перерыва.`
       : "";
   };
   form.period_start.oninput = updateUntil;
   updateUntil();
 
-  form.onsubmit = async (ev) => {
-    ev.preventDefault();
-    await submitForm(form, async () => {
-      await api("POST", `/api/athletes/${id}/payments`, {
-        period_start: form.period_start.value,
-        amount: form.amount.value || null,
-      });
-      state.list = null;
-      haptic("success");
-      back();
-      toast("Оплата сохранена");
+  bindForm(form, "Сохранить оплату", async () => {
+    await api("POST", `/api/athletes/${id}/payments`, {
+      period_start: form.period_start.value,
+      amount: form.amount.value || null,
     });
+    state.list = null;
+    haptic("success");
+    back();
+    toast("Оплата сохранена");
+  });
+}
+
+// ---------- экран: заморозка ----------
+async function renderFreezeForm(id) {
+  const a = await api("GET", `/api/athletes/${id}`);
+  const today = todayIso();
+  const start = today < a.last_payment ? a.last_payment : today;
+  const presets = [["7", "Неделя"], ["14", "2 недели"], ["month", "Месяц"], ["", "Без даты"]];
+
+  app.innerHTML = `
+    ${backLink()}
+    <h1>Заморозка</h1>
+    <div class="meta">${esc(a.full_name)} · оплачено до ${fmtDate(a.paid_until)}</div>
+    <form novalidate>
+      <div class="form">
+        <label class="field"><span>Начало</span>
+          <input name="start" type="date" min="${a.last_payment}" max="${a.paid_until}" value="${start}" required></label>
+        <label class="field"><span>Вернётся</span>
+          <input name="end" type="date" min="${addDays(start, 1)}" value="${addDays(start, 14)}"></label>
+      </div>
+      <div class="presets">${presets.map(([key, label]) =>
+        `<button type="button" class="preset" data-preset="${key}">${label}</button>`).join("")}</div>
+      <div class="hint" id="freeze-hint"></div>
+      ${formTail}
+    </form>
+  `;
+
+  bindBack();
+  const form = app.querySelector("form");
+  const hint = document.getElementById("freeze-hint");
+  const update = () => {
+    const s = form.start.value, e = form.end.value;
+    form.end.min = s ? addDays(s, 1) : "";
+    if (!s) { hint.textContent = ""; return; }
+    if (!e) {
+      hint.textContent = "Без даты: пока абонемент заморожен, срок оплаты сдвигается каждый день. Когда спортсмен вернётся, нажмите «Разморозить».";
+      return;
+    }
+    const n = daysBetween(s, e);
+    hint.textContent = n > 0
+      ? `${days(n)} заморозки. Будет оплачено до ${fmtDate(addDays(a.paid_until, n))}.`
+      : "Дата возвращения должна быть позже начала.";
   };
+  form.start.oninput = update;
+  form.end.oninput = update;
+  app.querySelectorAll("[data-preset]").forEach((el) => {
+    el.onclick = () => {
+      const s = form.start.value || today;
+      const key = el.dataset.preset;
+      form.end.value = key === "" ? "" : key === "month" ? addMonths(s, 1) : addDays(s, Number(key));
+      update();
+    };
+  });
+  update();
+
+  bindForm(form, "Заморозить", async () => {
+    await api("POST", `/api/athletes/${id}/freezes`, { start: form.start.value, end: form.end.value || null });
+    state.list = null;
+    haptic("success");
+    back();
+    toast("Абонемент заморожен");
+  });
 }
 
 // ---------- экран: группы ----------
@@ -582,19 +764,17 @@ async function renderGroups() {
     ${list.length ? `<div class="list">${list.map((g) => `
       <button class="row" data-id="${g.id}">
         <span class="row-main">
-          <div class="row-name">${esc(g.name)}</div>
-          <div class="row-sub">${g.athletes} ${plural(g.athletes, "спортсмен", "спортсмена", "спортсменов")}</div>
+          <span class="row-name">${esc(g.name)}</span>
+          <span class="row-sub">${people(g.athletes)}</span>
         </span>
-        <span class="chev">›</span>
       </button>`).join("")}</div>`
-      : `<div class="empty">Групп пока нет. Создайте, например, «Вечерняя» и «Детская».</div>`}
-    <button class="btn fab" data-action="add-group">＋ Новая группа</button>
+      : `<div class="empty">Групп пока нет. Например, «Вечерняя» и «Детская».</div>`}
   `;
   bindBack();
   app.querySelectorAll(".row").forEach((el) => {
     el.onclick = () => go("groupForm", { id: Number(el.dataset.id) });
   });
-  app.querySelector("[data-action=add-group]").onclick = () => go("groupForm");
+  setMain("Новая группа", () => go("groupForm"));
 }
 
 async function renderGroupForm(id) {
@@ -605,30 +785,26 @@ async function renderGroupForm(id) {
   app.innerHTML = `
     ${backLink()}
     <h1>${editing ? "Группа" : "Новая группа"}</h1>
-    <div class="meta">${editing ? `${g.athletes} ${plural(g.athletes, "спортсмен", "спортсмена", "спортсменов")}` : ""}</div>
+    <div class="meta">${editing ? people(g.athletes) : ""}</div>
     <form novalidate>
       <div class="form">
         <label class="field"><span>Название</span>
           <input name="name" maxlength="50" autocomplete="off" required value="${esc(g?.name)}"></label>
       </div>
-      <div class="error" hidden></div>
-      <button class="btn" type="submit">${editing ? "Сохранить" : "Создать"}</button>
-      ${editing ? `<button class="btn danger" type="button" data-action="delete">🗑 Удалить группу</button>` : ""}
+      ${formTail}
     </form>
+    ${editing ? `<div class="list danger-zone"><button class="action danger" data-action="delete">Удалить группу</button></div>` : ""}
   `;
   bindBack();
   const form = app.querySelector("form");
   if (!editing) form.name.focus();
-  form.onsubmit = async (ev) => {
-    ev.preventDefault();
-    await submitForm(form, async () => {
-      if (editing) await api("PUT", `/api/groups/${id}`, { name: form.name.value });
-      else await api("POST", "/api/groups", { name: form.name.value });
-      state.list = null;
-      haptic("success");
-      back();
-    });
-  };
+  bindForm(form, editing ? "Сохранить" : "Создать", async () => {
+    if (editing) await api("PUT", `/api/groups/${id}`, { name: form.name.value });
+    else await api("POST", "/api/groups", { name: form.name.value });
+    state.list = null;
+    haptic("success");
+    back();
+  });
   if (editing) {
     app.querySelector("[data-action=delete]").onclick = async () => {
       const text = g.athletes
@@ -646,22 +822,6 @@ async function renderGroupForm(id) {
   }
 }
 
-async function submitForm(form, action) {
-  const btn = form.querySelector("[type=submit]");
-  const err = form.querySelector(".error");
-  btn.disabled = true;
-  err.hidden = true;
-  try {
-    await action();
-  } catch (e) {
-    if (e instanceof AuthError) return showError(e);
-    err.textContent = e.message;
-    err.hidden = false;
-    haptic("error");
-    btn.disabled = false;
-  }
-}
-
 // ---------- запуск ----------
 (function init() {
   if (!tg || !tg.initData) {
@@ -673,6 +833,9 @@ async function submitForm(form, action) {
     tg.ready();
     tg.expand();
     tg.BackButton.onClick(back);
+    tg.MainButton.onClick(onMainClick);
+  } else {
+    mainBtnEl.onclick = onMainClick;
   }
   state.stack = [{ view: "list", params: {} }];
   render();

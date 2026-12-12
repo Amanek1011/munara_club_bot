@@ -4,7 +4,7 @@
 """
 import calendar
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 
 from config import config
@@ -32,24 +32,93 @@ def add_months(d: date, months: int) -> date:
 
 
 @dataclass(frozen=True)
+class Freeze:
+    """Заморозка абонемента: с start (включительно) до end — дня возвращения.
+    end = None — заморожен «до возвращения», дни идут, пока не разморозят."""
+    id: int
+    start: date
+    end: date | None
+
+    def days(self, on: date) -> int:
+        end = self.end if self.end is not None else max(on, self.start)
+        return max(0, (end - self.start).days)
+
+    def is_active(self, on: date) -> bool:
+        return self.start <= on and (self.end is None or self.end > on)
+
+
+@dataclass(frozen=True)
 class PaymentStatus:
-    code: str              # 'none' | 'overdue' | 'soon' | 'ok'
+    code: str              # 'none' | 'overdue' | 'soon' | 'ok' | 'frozen'
     paid_until: date | None
     days_left: int | None  # < 0 — сколько дней просрочено
+    freeze: Freeze | None = None  # текущая или запланированная заморозка
 
 
-def payment_status(last_payment: date | None, on: date) -> PaymentStatus:
+def paid_until(last_payment: date, freezes, on: date) -> date:
+    """Конец оплаченного месяца + дни заморозок этого месяца.
+
+    Учитываются заморозки, начатые не раньше начала периода и не позже его конца
+    (с учётом предыдущих заморозок): заморозить уже истёкший абонемент нельзя.
+    """
+    until = add_months(last_payment, PAID_MONTHS)
+    for f in sorted(freezes, key=lambda f: f.start):
+        if last_payment <= f.start <= until:
+            until += timedelta(days=f.days(on))
+    return until
+
+
+def current_freeze(last_payment: date | None, freezes, on: date) -> Freeze | None:
+    """Идущая сейчас заморозка, а если её нет — ближайшая запланированная."""
+    if last_payment is None:
+        return None
+    relevant = [f for f in freezes if f.start >= last_payment and (f.end is None or f.end > on)]
+    return min(relevant, key=lambda f: f.start, default=None)
+
+
+def payment_status(last_payment: date | None, on: date, freezes=()) -> PaymentStatus:
     if last_payment is None:
         return PaymentStatus("none", None, None)
-    paid_until = add_months(last_payment, PAID_MONTHS)
-    days_left = (paid_until - on).days
-    if days_left < 0:
+    until = paid_until(last_payment, freezes, on)
+    freeze = current_freeze(last_payment, freezes, on)
+    days_left = (until - on).days
+    if freeze is not None and freeze.is_active(on):
+        code = "frozen"
+    elif days_left < 0:
         code = "overdue"
     elif days_left <= WARN_DAYS:
         code = "soon"
     else:
         code = "ok"
-    return PaymentStatus(code, paid_until, days_left)
+    return PaymentStatus(code, until, days_left, freeze)
+
+
+MAX_FREEZE_DAYS = 180
+
+
+def check_new_freeze(start: date, end: date | None, last_payment: date | None, freezes, on: date) -> None:
+    """Проверяет, можно ли добавить заморозку. Бросает ValidationError с понятным текстом."""
+    if last_payment is None:
+        raise ValidationError("Сначала отметьте оплату — замораживать нечего")
+    if end is None and start > on:
+        raise ValidationError("Заморозку без даты возвращения можно начать только сегодня или раньше")
+    if end is not None:
+        if end <= start:
+            raise ValidationError("Дата возвращения должна быть позже начала заморозки")
+        if (end - start).days > MAX_FREEZE_DAYS:
+            raise ValidationError(f"Заморозка не может быть дольше {MAX_FREEZE_DAYS} дней")
+    if start < last_payment:
+        raise ValidationError(f"Заморозка должна начинаться не раньше начала оплаченного месяца ({fmt_date(last_payment)})")
+    until = paid_until(last_payment, freezes, on)
+    if start > until:
+        raise ValidationError(f"Абонемент закончился {fmt_date(until)} — заморозить можно только оплаченный период")
+    for f in freezes:
+        if f.start < last_payment:
+            continue
+        f_end = f.end if f.end is not None else date.max
+        new_end = end if end is not None else date.max
+        if start < f_end and f.start < new_end:
+            raise ValidationError("Пересекается с другой заморозкой")
 
 
 # ---------- проверка ввода ----------
@@ -144,7 +213,8 @@ def build_reminder_text(athletes, on: date) -> str | None:
     """Текст напоминания для администратора или None, если всё оплачено."""
     overdue, soon, never = [], [], []
     for a in athletes:
-        st = payment_status(a["last_payment"], on)
+        # Замороженные (code 'frozen') в напоминание не попадают
+        st = payment_status(a["last_payment"], on, a.get("freezes", ()))
         group = a.get("group_name")  # есть и у asyncpg.Record, и у dict
         name = f"{a['full_name']} ({group})" if group else a["full_name"]
         if st.code == "overdue":

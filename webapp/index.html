@@ -9,8 +9,10 @@
 </head>
 <body>
   <div id="app">
-    <div class="loading">Загрузка…</div>
+    <div class="empty">Загрузка…</div>
   </div>
+  <!-- Главная кнопка экрана. В Telegram вместо неё используется нативная MainButton -->
+  <div id="bottombar" class="bottombar" hidden><button class="btn" id="mainbtn" type="button"></button></div>
   <div id="toast" class="toast" hidden></div>
   <script src="/static/app.js"></script>
 </body>
