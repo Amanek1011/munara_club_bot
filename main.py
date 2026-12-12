@@ -12,9 +12,11 @@ from aiogram.types import (
     BufferedInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    LabeledPrice,
     MenuButtonDefault,
     MenuButtonWebApp,
     Message,
+    PreCheckoutQuery,
     WebAppInfo,
 )
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler
@@ -187,6 +189,150 @@ async def stats(message: Message) -> None:
     )
 
 
+# ---------- подписка зала (Telegram Stars) ----------
+PLAN_PAYLOAD = "plan:"
+
+
+async def create_invoice(gym_id: int, user_id: int) -> str:
+    """Ссылка на счёт в звёздах Telegram — мини-приложение открывает её через openInvoice."""
+    gym = await db.get_gym(gym_id)
+    return await bot.create_invoice_link(
+        title=f"Подписка на {config.plan_days} дней",
+        description=f"Зал «{gym['name']}»: учёт без ограничения числа спортсменов",
+        payload=f"{PLAN_PAYLOAD}{gym_id}",
+        currency="XTR",  # Telegram Stars: provider_token не нужен
+        prices=[LabeledPrice(label=f"{config.plan_days} дней", amount=config.plan_price_stars)],
+    )
+
+
+@router.pre_checkout_query()
+async def pre_checkout(query: PreCheckoutQuery) -> None:
+    """Telegram спрашивает перед списанием, можно ли принять оплату."""
+    ok = False
+    if query.invoice_payload.startswith(PLAN_PAYLOAD) and query.currency == "XTR":
+        try:
+            ok = await db.get_gym(int(query.invoice_payload[len(PLAN_PAYLOAD):])) is not None
+        except ValueError:
+            ok = False
+    if ok:
+        await query.answer(ok=True)
+    else:
+        await query.answer(ok=False, error_message="Зал не найден — откройте приложение заново")
+
+
+@router.message(F.successful_payment)
+async def successful_payment(message: Message) -> None:
+    pay = message.successful_payment
+    gym_id = int(pay.invoice_payload[len(PLAN_PAYLOAD):])
+    until = await db.extend_plan(
+        gym_id, config.plan_days, service.today(), source="stars", user_id=message.from_user.id,
+        stars=pay.total_amount, charge_id=pay.telegram_payment_charge_id,
+    )
+    if until is None:
+        log.warning("Платёж %s уже учтён или зал %s удалён", pay.telegram_payment_charge_id, gym_id)
+        return
+    log.info("Зал %s оплатил подписку до %s (%s ⭐)", gym_id, until, pay.total_amount)
+    await message.answer(
+        f"Спасибо! Подписка оплачена до {service.fmt_date(until)} включительно.",
+        reply_markup=app_keyboard(),
+    )
+    await notify_admins(f"💫 Зал id {gym_id} оплатил подписку: {pay.total_amount} ⭐, до {service.fmt_date(until)}.\n"
+                        f"Платёж: {pay.telegram_payment_charge_id}, пользователь {message.from_user.id}")
+
+
+@router.message(Command("paysupport"))
+async def pay_support(message: Message) -> None:
+    """Обязательная по правилам Telegram команда поддержки по платежам."""
+    contact = config.support_contact or "владельцу бота"
+    await message.answer(
+        f"Вопросы по оплате подписки и возврату звёзд: напишите {contact}. "
+        "Укажите название зала и дату оплаты.\n\n"
+        f"Подписка: {config.plan_price_stars} ⭐ за {config.plan_days} дней, бесплатно — "
+        f"до {config.free_athletes} спортсменов.\nУсловия и политика конфиденциальности: /terms"
+    )
+
+
+@router.message(Command("terms"))
+async def terms(message: Message) -> None:
+    if config.webapp_url:
+        await message.answer(f"Политика конфиденциальности и условия: {config.webapp_url}/privacy")
+    else:
+        await message.answer("Политика конфиденциальности пока не опубликована.")
+
+
+# ---------- команды владельца бота ----------
+@router.message(Command("gyms"), F.from_user.id.in_(config.admin_ids))
+async def list_gyms_cmd(message: Message) -> None:
+    on = service.today()
+    lines = []
+    for g in await db.list_gyms():
+        plan = service.gym_plan(g, on)
+        state = {"unlimited": "без ограничений", "free": "бесплатный",
+                 "paid": f"до {service.fmt_date(plan.until)}"}[plan.kind]
+        lines.append(f"{g['id']}. {g['name']} — {g['athletes_count']} чел., {state}")
+    text = "\n".join(lines) or "Залов пока нет"
+    await message.answer(text[:4000] + "\n\n/grant id дней · /free id on|off · /refund user_id charge_id")
+
+
+@router.message(Command("grant"), F.from_user.id.in_(config.admin_ids))
+async def grant(message: Message, command: CommandObject) -> None:
+    """Продлить подписку вручную (оплата наличными, переводом, пилотный зал): /grant 5 30"""
+    try:
+        gym_id, days = (int(x) for x in (command.args or "").split())
+        if not 1 <= days <= 3660:
+            raise ValueError
+    except ValueError:
+        await message.answer("Формат: /grant <id зала> <дней>, например /grant 5 30")
+        return
+    until = await db.extend_plan(gym_id, days, service.today(), source="manual", user_id=message.from_user.id)
+    if until is None:
+        await message.answer("Зал не найден")
+        return
+    await message.answer(f"Зал {gym_id}: подписка до {service.fmt_date(until)}")
+    for owner_id in await db.owner_ids(gym_id):
+        try:
+            await bot.send_message(owner_id, f"Подписка зала продлена до {service.fmt_date(until)} включительно.")
+        except TelegramAPIError as e:
+            log.warning("Не удалось уведомить владельца %s: %s", owner_id, e)
+
+
+@router.message(Command("free"), F.from_user.id.in_(config.admin_ids))
+async def free_forever(message: Message, command: CommandObject) -> None:
+    """Зал без ограничений навсегда (или снять это): /free 5 on"""
+    parts = (command.args or "").split()
+    if len(parts) != 2 or not parts[0].isdigit() or parts[1] not in ("on", "off"):
+        await message.answer("Формат: /free <id зала> on|off")
+        return
+    if not await db.set_free_forever(int(parts[0]), parts[1] == "on"):
+        await message.answer("Зал не найден")
+        return
+    await message.answer(f"Зал {parts[0]}: {'без ограничений' if parts[1] == 'on' else 'обычный тариф'}")
+
+
+@router.message(Command("refund"), F.from_user.id.in_(config.admin_ids))
+async def refund(message: Message, command: CommandObject) -> None:
+    """Вернуть звёзды за платёж: /refund <user_id> <charge_id> (из уведомления об оплате).
+    Срок подписки не меняется — при необходимости поправьте его вручную."""
+    parts = (command.args or "").split()
+    if len(parts) != 2 or not parts[0].isdigit():
+        await message.answer("Формат: /refund <user_id> <charge_id>")
+        return
+    try:
+        await bot.refund_star_payment(user_id=int(parts[0]), telegram_payment_charge_id=parts[1])
+    except TelegramAPIError as e:
+        await message.answer(f"Не удалось вернуть: {e.message}")
+        return
+    await message.answer("Звёзды возвращены.")
+
+
+async def notify_admins(text: str) -> None:
+    for admin_id in config.admin_ids:
+        try:
+            await bot.send_message(admin_id, text)
+        except TelegramAPIError as e:
+            log.warning("Не удалось уведомить %s: %s", admin_id, e)
+
+
 @router.message()
 async def fallback(message: Message) -> None:
     await start(message)
@@ -243,6 +389,28 @@ async def send_client_reminders(gym, today) -> None:
                 log.warning("Не удалось напомнить подписчику %s: %s", user_id, e)
 
 
+async def send_plan_notice(gym, today) -> None:
+    """Владельцам: подписка заканчивается через 3 дня, сегодня или уже закончилась."""
+    plan = service.gym_plan(gym, today)
+    until = gym["plan_until"]
+    if gym["free_forever"] or until is None or config.free_athletes <= 0:
+        return
+    left = (until - today).days
+    if left in (3, 0):
+        text = (f"Подписка зала «{gym['name']}» оплачена до {service.fmt_date(until)} включительно. "
+                "Продлить: Настройки → Подписка.")
+    elif left == -1 and plan.athletes > config.free_athletes:
+        text = (f"Подписка зала «{gym['name']}» закончилась. Все данные сохранены, но добавлять новых "
+                f"спортсменов можно, только пока их не больше {config.free_athletes}. Продлить: Настройки → Подписка.")
+    else:
+        return
+    for owner_id in await db.owner_ids(gym["id"]):
+        try:
+            await bot.send_message(owner_id, text, reply_markup=app_keyboard())
+        except TelegramAPIError as e:
+            log.warning("Не удалось уведомить владельца %s: %s", owner_id, e)
+
+
 async def send_file(user_id: int, data: bytes, filename: str, caption: str) -> None:
     await bot.send_document(user_id, BufferedInputFile(data, filename=filename), caption=caption)
 
@@ -265,6 +433,8 @@ async def reminders_loop() -> None:
                     if (gym["client_reminders"] and now.time() >= gym["reminder_time"]
                             and await db.claim_reminder(gym["id"], now.date(), "client_reminder")):
                         await send_client_reminders(gym, now.date())
+                    if now.time() >= gym["reminder_time"] and await db.claim_reminder(gym["id"], now.date(), "plan_notice"):
+                        await send_plan_notice(gym, now.date())
                 except Exception:
                     # Ошибка в одном зале не должна мешать остальным
                     log.exception("Ошибка напоминания зала %s", gym["id"])
@@ -280,6 +450,8 @@ async def setup_bot_ui() -> None:
         BotCommand(command="start", description="Открыть приложение"),
         BotCommand(command="remind", description="Кто должен оплатить"),
         BotCommand(command="stop", description="Отключить напоминания об оплате"),
+        BotCommand(command="paysupport", description="Помощь по оплате подписки"),
+        BotCommand(command="terms", description="Политика конфиденциальности"),
     ])
     if config.webapp_url:
         menu_button = MenuButtonWebApp(text="Оплаты", web_app=WebAppInfo(url=config.webapp_url))
@@ -317,7 +489,8 @@ async def main() -> None:
     dp.include_router(router)
 
     bot_info = await bot.get_me()
-    app = create_app(db, on_gym_created=notify_gym_created, bot_username=bot_info.username, send_file=send_file)
+    app = create_app(db, on_gym_created=notify_gym_created, bot_username=bot_info.username, send_file=send_file,
+                     create_invoice=create_invoice if config.free_athletes > 0 else None)
     if config.use_webhook:
         SimpleRequestHandler(dispatcher=dp, bot=bot, secret_token=webhook_secret()).register(
             app, path=WEBHOOK_PATH

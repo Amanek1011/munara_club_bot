@@ -190,6 +190,28 @@ CREATE TABLE IF NOT EXISTS client_notices (
 );
 ALTER TABLE gyms ADD COLUMN IF NOT EXISTS client_reminders BOOLEAN NOT NULL DEFAULT TRUE;
 
+-- Подписка зала: plan_until — до какого дня оплачено (включительно), free_forever — без ограничений
+-- (залы, созданные до появления подписки, и залы владельцев бота)
+ALTER TABLE gyms ADD COLUMN IF NOT EXISTS plan_until DATE;
+ALTER TABLE gyms ADD COLUMN IF NOT EXISTS free_forever BOOLEAN;
+UPDATE gyms SET free_forever = TRUE WHERE free_forever IS NULL;
+ALTER TABLE gyms ALTER COLUMN free_forever SET DEFAULT FALSE;
+ALTER TABLE gyms ALTER COLUMN free_forever SET NOT NULL;
+-- Когда владелец подтвердил согласие спортсменов на обработку данных и принял политику
+ALTER TABLE gyms ADD COLUMN IF NOT EXISTS terms_accepted_at TIMESTAMPTZ;
+
+-- История продлений подписки (Telegram Stars или вручную владельцем бота)
+CREATE TABLE IF NOT EXISTS gym_plan_payments (
+    id         SERIAL PRIMARY KEY,
+    gym_id     INTEGER REFERENCES gyms(id) ON DELETE SET NULL,
+    user_id    BIGINT,
+    source     VARCHAR(10) NOT NULL CHECK (source IN ('stars', 'manual')),
+    stars      INTEGER,
+    days       INTEGER NOT NULL,
+    charge_id  VARCHAR(255) UNIQUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 -- Служебные значения бота (например, дата последнего напоминания зала)
 CREATE TABLE IF NOT EXISTS bot_state (
     key   TEXT PRIMARY KEY,
@@ -217,7 +239,9 @@ ATHLETE_COLUMNS = """
     FROM athletes a LEFT JOIN groups g ON g.group_id = a.group_id
 """
 
-GYM_COLUMNS = "g.id, g.name, g.currency, g.reminder_time, g.reminder_days, g.client_reminders"
+GYM_COLUMNS = """g.id, g.name, g.currency, g.reminder_time, g.reminder_days, g.client_reminders,
+    g.plan_until, g.free_forever,
+    (SELECT COUNT(*) FROM athletes x WHERE x.gym_id = g.id) AS athletes_count"""
 
 
 @dataclass(frozen=True)
@@ -258,7 +282,8 @@ class Database:
             if not legacy_admins:
                 log.warning("Есть данные без зала, но ADMIN_ID не задан — не знаю, кому их отдать")
                 return
-            gym_id = await self._insert_gym(conn, legacy_gym_name, defaults, min(legacy_admins))
+            # Зал, работавший до появления подписки, остаётся бесплатным
+            gym_id = await self._insert_gym(conn, legacy_gym_name, defaults, min(legacy_admins), free_forever=True)
             await conn.execute("UPDATE groups SET gym_id = $1 WHERE gym_id IS NULL", gym_id)
             await conn.execute("UPDATE athletes SET gym_id = $1 WHERE gym_id IS NULL", gym_id)
             for user_id in legacy_admins:
@@ -270,11 +295,13 @@ class Database:
 
     # ---------- залы и сотрудники ----------
     @staticmethod
-    async def _insert_gym(conn, name: str, s: GymSettings, created_by: int | None) -> int:
+    async def _insert_gym(conn, name: str, s: GymSettings, created_by: int | None,
+                          free_forever: bool = False, terms: bool = False) -> int:
         return await conn.fetchval(
-            """INSERT INTO gyms (name, currency, reminder_time, reminder_days, created_by)
-               VALUES ($1, $2, $3, $4, $5) RETURNING id""",
-            name, s.currency, s.reminder_time, list(s.reminder_days), created_by,
+            """INSERT INTO gyms (name, currency, reminder_time, reminder_days, created_by, free_forever,
+                                 terms_accepted_at)
+               VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $7 THEN now() END) RETURNING id""",
+            name, s.currency, s.reminder_time, list(s.reminder_days), created_by, free_forever, terms,
         )
 
     async def get_membership(self, user_id: int) -> asyncpg.Record | None:
@@ -286,11 +313,11 @@ class Database:
         )
 
     async def create_gym(self, user_id: int, name: str, settings: GymSettings,
-                         staff_name: str | None = None) -> int | None:
+                         staff_name: str | None = None, free_forever: bool = False) -> int | None:
         """Создаёт зал, пользователь становится владельцем. None — он уже работает в зале."""
         try:
             async with self.pool.acquire() as conn, conn.transaction():
-                gym_id = await self._insert_gym(conn, name, settings, user_id)
+                gym_id = await self._insert_gym(conn, name, settings, user_id, free_forever, terms=True)
                 added = await conn.fetchval(
                     """INSERT INTO staff (user_id, gym_id, role, name) VALUES ($1, $2, 'owner', $3)
                        ON CONFLICT (user_id) DO NOTHING RETURNING user_id""",
@@ -446,6 +473,43 @@ class Database:
                WHERE gym_id = $1 ORDER BY id DESC LIMIT $2""",
             gym_id, limit,
         )
+
+    # ---------- подписка зала ----------
+    async def extend_plan(self, gym_id: int, days: int, today: date, *, source: str, user_id: int | None,
+                          stars: int | None = None, charge_id: str | None = None) -> date | None:
+        """Продлевает подписку на days дней от сегодня или от конца текущей. None — зала нет
+        или этот платёж (charge_id) уже учтён (Telegram может прислать его повторно)."""
+        async with self.pool.acquire() as conn, conn.transaction():
+            current = await conn.fetchrow("SELECT plan_until FROM gyms WHERE id = $1 FOR UPDATE", gym_id)
+            if current is None:
+                return None
+            logged = await conn.fetchval(
+                """INSERT INTO gym_plan_payments (gym_id, user_id, source, stars, days, charge_id)
+                   VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (charge_id) DO NOTHING RETURNING id""",
+                gym_id, user_id, source, stars, days, charge_id,
+            )
+            if logged is None:
+                return None
+            # plan_until — последний оплаченный день: 30 дней с сегодня = по today + 29
+            last_paid = today - timedelta(days=1)
+            if current["plan_until"] is not None:
+                last_paid = max(last_paid, current["plan_until"])
+            start = last_paid
+            until = start + timedelta(days=days)
+            await conn.execute("UPDATE gyms SET plan_until = $2 WHERE id = $1", gym_id, until)
+            return until
+
+    async def set_free_forever(self, gym_id: int, value: bool) -> bool:
+        result = await self.pool.execute("UPDATE gyms SET free_forever = $2 WHERE id = $1", gym_id, value)
+        return result != "UPDATE 0"
+
+    async def get_gym(self, gym_id: int) -> asyncpg.Record | None:
+        return await self.pool.fetchrow(f"SELECT {GYM_COLUMNS} FROM gyms g WHERE g.id = $1", gym_id)
+
+    async def delete_gym(self, gym_id: int) -> bool:
+        """Удаляет зал со всеми данными: спортсменами, оплатами, сотрудниками, журналом."""
+        result = await self.pool.execute("DELETE FROM gyms WHERE id = $1", gym_id)
+        return result != "DELETE 0"
 
     async def stats(self) -> asyncpg.Record:
         """Сводка для владельца бота."""

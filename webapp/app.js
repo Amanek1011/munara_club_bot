@@ -304,6 +304,8 @@ function bindBack() {
 const VIEWS = {
   onboarding: () => renderOnboarding(),
   settings: () => renderSettings(),
+  plan: () => renderPlan(),
+  deleteGym: () => renderDeleteGym(),
   attendance: () => renderAttendance(),
   singleForm: (p) => renderSingleForm(p.id),
   clients: (p) => renderClients(p.id),
@@ -704,6 +706,22 @@ async function renderAthleteForm(id) {
   const a = editing ? await api("GET", `/api/athletes/${id}`) : null;
   const today = todayIso();
   const defaultGroup = editing ? a.group_id : (typeof state.group === "number" ? state.group : null);
+  if (!editing) {
+    state.me = await api("GET", "/api/me");  // актуальное число спортсменов для лимита
+    const plan = state.me.gym.plan;
+    if (!plan.can_add) {
+      app.innerHTML = `
+        ${backLink()}
+        <h1>Новый спортсмен</h1>
+        <div class="meta">Бесплатно можно вести до ${plan.limit} спортсменов — в зале уже ${plan.athletes}.</div>
+        <div class="hint">${isOwner()
+          ? `Подписка снимает ограничение: ${plan.price_stars} ⭐ за ${plan.days} дней. Все данные сохраняются.`
+          : "Попросите владельца зала оформить подписку (Настройки → Подписка)."}</div>`;
+      bindBack();
+      if (isOwner()) setMain("Оформить подписку", () => replaceWith("plan"));
+      return;
+    }
+  }
 
   app.innerHTML = `
     ${backLink()}
@@ -1111,18 +1129,110 @@ async function renderOnboarding() {
         <label class="field"><span>Название зала</span>
           <input name="name" maxlength="80" autocomplete="off" placeholder="Например, Кунг-фу 5 мкр" required></label>
       </div>
+      <div class="list" style="margin-top:12px">
+        <button type="button" class="choice multi" data-action="consent">
+          <span class="grow">Спортсмены (а за детей — родители) согласны, что их ФИО, даты рождения и оплаты хранятся в этом сервисе</span>
+        </button>
+      </div>
+      <div class="hint">Подробнее — в <a href="#" data-action="privacy">политике конфиденциальности</a>.
+        ${state.me.free_athletes > 0 ? `Бесплатно — до ${state.me.free_athletes} спортсменов.` : ""}</div>
       ${formTail}
     </form>
   `;
   const form = app.querySelector("form");
   form.name.focus();
+  let consent = false;
+  const consentBtn = app.querySelector("[data-action=consent]");
+  consentBtn.onclick = () => { consent = !consent; consentBtn.classList.toggle("active", consent); };
+  app.querySelector("[data-action=privacy]").onclick = (ev) => { ev.preventDefault(); openPrivacy(); };
   bindForm(form, "Создать зал", async () => {
-    await api("POST", "/api/gyms", { name: form.name.value });
+    if (!consent) throw new Error("Отметьте согласие спортсменов на хранение данных");
+    await api("POST", "/api/gyms", { name: form.name.value, accept_terms: true });
     state.me = await api("GET", "/api/me");
     state.list = null;
     state.stack = [{ view: "list", params: {} }];
     haptic("success");
     await render();
+  });
+}
+
+function openPrivacy() {
+  const url = `${location.origin}/privacy`;
+  if (inTelegramClient && tg.openLink) tg.openLink(url); else window.open(url, "_blank");
+}
+
+function planHint(plan) {
+  if (plan.kind === "paid") return `до ${fmtDate(plan.until)}`;
+  if (plan.kind === "unlimited") return "без ограничений";
+  return `бесплатно · ${plan.athletes} из ${plan.limit}`;
+}
+
+// ---------- экран: подписка ----------
+async function renderPlan() {
+  state.me = await api("GET", "/api/me");
+  const plan = state.me.gym.plan;
+  const status = plan.kind === "paid"
+    ? `Оплачено до ${fmtDate(plan.until)} включительно. Спортсменов — без ограничений.`
+    : plan.kind === "unlimited" ? "Ваш зал работает без ограничений."
+    : `Бесплатный тариф: до ${plan.limit} спортсменов. Сейчас ${plan.athletes}.`;
+  app.innerHTML = `
+    ${backLink()}
+    <h1>Подписка</h1>
+    <div class="meta">${status}</div>
+    ${plan.kind !== "unlimited" ? `
+    <div class="list info">
+      <div class="info-row"><span class="key">Бесплатно</span><span class="val">до ${plan.free_athletes} спортсменов</span></div>
+      <div class="info-row"><span class="key">Подписка</span><span class="val">${plan.price_stars} ⭐ за ${plan.days} дней</span></div>
+      <div class="info-row"><span class="key">Что даёт</span><span class="val">сколько угодно спортсменов</span></div>
+    </div>
+    <div class="hint">Оплата звёздами Telegram — прямо здесь, без карты в приложении. Звёзды покупаются в Telegram.
+      Если подписка закончится, данные останутся: просто нельзя будет добавлять новых спортсменов сверх ${plan.free_athletes}.
+      Вопросы по оплате — команда /paysupport у бота.</div>` : ""}
+  `;
+  bindBack();
+  if (plan.kind === "unlimited") return;
+  setMain(plan.kind === "paid" ? `Продлить на ${plan.days} дней · ${plan.price_stars} ⭐` : `Оплатить ${plan.days} дней · ${plan.price_stars} ⭐`,
+    () => runMain(async () => {
+      try {
+        const { link } = await api("POST", "/api/plan/invoice");
+        if (!(inTelegramClient && tg.openInvoice)) { window.open(link, "_blank"); return; }
+        tg.openInvoice(link, async (status) => {
+          if (status === "paid") {
+            haptic("success");
+            toast("Оплачено, спасибо!");
+            // Бот получает подтверждение оплаты чуть позже — обновляем через пару секунд
+            setTimeout(() => { if (currentView() === "plan") render(); }, 2500);
+          } else if (status === "failed") {
+            toast("Оплата не прошла");
+          }
+        });
+      } catch (e) { showError(e); }
+    }));
+}
+
+// ---------- экран: удалить зал ----------
+async function renderDeleteGym() {
+  const name = state.me.gym.name;
+  app.innerHTML = `
+    ${backLink()}
+    <h1>Удалить зал</h1>
+    <div class="meta">Будут удалены все спортсмены, оплаты, посещения, группы, сотрудники и журнал зала «${esc(name)}». Восстановить их будет нельзя.</div>
+    <div class="hint">Сначала можно сохранить данные: Настройки → Выгрузить в Excel.</div>
+    <form novalidate>
+      <div class="form">
+        <label class="field"><span>Введите название зала</span>
+          <input name="confirm" autocomplete="off" placeholder="${esc(name)}" required></label>
+      </div>
+      ${formTail}
+    </form>
+  `;
+  bindBack();
+  const form = app.querySelector("form");
+  bindForm(form, "Удалить навсегда", async () => {
+    if (!await confirmDialog(`Точно удалить «${name}» со всеми данными?`)) return;
+    await api("DELETE", "/api/gym", { confirm: form.confirm.value });
+    haptic("success");
+    location.reload();
   });
 }
 
@@ -1139,6 +1249,7 @@ async function renderSettings() {
     owner ? ["staff", "Сотрудники", ""] : null,
     owner ? ["audit", "Журнал действий", ""] : null,
     owner ? ["export", "Выгрузить в Excel", "в чат с ботом"] : null,
+    owner && gym.plan.kind !== "unlimited" ? ["plan", "Подписка", planHint(gym.plan)] : null,
   ].filter(Boolean);
 
   app.innerHTML = `
@@ -1176,7 +1287,11 @@ async function renderSettings() {
         </button>
       </div>
       ${formTail}
-    </form>` : `<div class="hint" style="margin-top:12px">${ROLE_HINTS[role()]} Настройки зала меняет владелец.</div>`}
+    </form>
+    <div class="list danger-zone">
+      <button class="action danger" data-action="delete-gym">Удалить зал и все данные</button>
+    </div>` : `<div class="hint" style="margin-top:12px">${ROLE_HINTS[role()]} Настройки зала меняет владелец.</div>`}
+    <div class="hint" style="margin-top:16px"><a href="#" data-action="privacy">Политика конфиденциальности</a></div>
   `;
 
   bindBack();
@@ -1185,6 +1300,9 @@ async function renderSettings() {
   on("staff", "staff");
   on("audit", "audit");
   on("tariffs", "tariffs");
+  on("plan", "plan");
+  on("delete-gym", "deleteGym");
+  app.querySelector("[data-action=privacy]").onclick = (ev) => { ev.preventDefault(); openPrivacy(); };
   const exportBtn = app.querySelector("[data-action=export]");
   if (exportBtn) exportBtn.onclick = async () => {
     exportBtn.disabled = true;

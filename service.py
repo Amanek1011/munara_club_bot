@@ -393,3 +393,27 @@ def clean_visits(value) -> int | None:
     if not 1 <= visits <= 100:
         raise ValidationError("Число занятий — от 1 до 100")
     return visits
+
+
+# ---------- подписка зала ----------
+@dataclass(frozen=True)
+class Plan:
+    kind: str              # 'unlimited' — без ограничений, 'paid' — оплачено, 'free' — бесплатный
+    until: date | None     # для 'paid' — последний оплаченный день
+    limit: int | None      # сколько спортсменов можно в бесплатном тарифе
+    athletes: int
+
+    @property
+    def can_add(self) -> bool:
+        return self.kind != "free" or self.athletes < self.limit
+
+
+def gym_plan(gym, on: date) -> Plan:
+    """Тариф зала. Бесплатно — до config.free_athletes спортсменов; больше — по подписке.
+    Если подписка закончилась, данные остаются, нельзя только добавлять новых сверх лимита."""
+    athletes = gym["athletes_count"]
+    if gym["free_forever"] or config.free_athletes <= 0:
+        return Plan("unlimited", None, None, athletes)
+    if gym["plan_until"] is not None and gym["plan_until"] >= on:
+        return Plan("paid", gym["plan_until"], None, athletes)
+    return Plan("free", gym["plan_until"], config.free_athletes, athletes)

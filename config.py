@@ -67,6 +67,14 @@ class Config:
     currency: str
     legacy_gym_name: str
 
+    # Подписка залов: бесплатно до free_athletes спортсменов, дальше — plan_price_stars звёзд
+    # Telegram за plan_days дней. free_athletes = 0 — без ограничений (подписка выключена).
+    free_athletes: int
+    plan_price_stars: int
+    plan_days: int
+    # Контакт для вопросов по оплате и данным (/paysupport, политика конфиденциальности), например @username
+    support_contact: str
+
 
 def _db_params() -> dict:
     # Хостинги (Railway, Render, Neon…) обычно выдают одну строку DATABASE_URL
@@ -108,6 +116,10 @@ def load_config() -> Config:
         reminder_days=_parse_days(os.getenv("REMINDER_DAYS", "0,2,4")),
         currency=os.getenv("CURRENCY", "сом"),
         legacy_gym_name=os.getenv("GYM_NAME", "Мой зал"),
+        free_athletes=int(os.getenv("FREE_ATHLETES", "20")),
+        plan_price_stars=int(os.getenv("PLAN_PRICE_STARS", "350")),
+        plan_days=int(os.getenv("PLAN_DAYS", "30")),
+        support_contact=os.getenv("SUPPORT_CONTACT", "").strip(),
     )
 
 

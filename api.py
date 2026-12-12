@@ -13,6 +13,7 @@
 Чужое (другой зал или не своя группа у тренера) выглядит как «не найдено» (404).
 """
 import logging
+from html import escape
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -36,6 +37,8 @@ GYM_CREATED_KEY = web.AppKey("on_gym_created", object)
 BOT_USERNAME_KEY = web.AppKey("bot_username", str)
 # Отправка файла пользователю в чат с ботом: async (user_id, data: bytes, filename, caption)
 SEND_FILE_KEY = web.AppKey("send_file", object)
+# Ссылка на счёт в Telegram Stars за подписку зала: async (gym_id, user_id) -> str
+INVOICE_KEY = web.AppKey("create_invoice", object)
 
 MANAGERS = ("owner", "admin")
 
@@ -213,6 +216,16 @@ def _gym_json(member) -> dict | None:
         "reminder_time": member["reminder_time"].strftime("%H:%M"),
         "reminder_days": sorted(member["reminder_days"]),
         "client_reminders": member["client_reminders"],
+        "plan": _plan_json(member),
+    }
+
+
+def _plan_json(gym) -> dict:
+    plan = service.gym_plan(gym, service.today())
+    return {
+        "kind": plan.kind, "until": _iso(plan.until), "limit": plan.limit, "athletes": plan.athletes,
+        "can_add": plan.can_add, "price_stars": config.plan_price_stars, "days": config.plan_days,
+        "free_athletes": config.free_athletes,
     }
 
 
@@ -309,6 +322,7 @@ async def me(request: web.Request) -> web.Response:
         "user": {"id": user.id, "first_name": user.first_name},
         "gym": _gym_json(request["member"]),
         "can_create_gym": config.open_registration or user.id in config.admin_ids,
+        "free_athletes": config.free_athletes,
     })
 
 
@@ -321,8 +335,12 @@ async def create_gym(request: web.Request) -> web.Response:
         raise ApiError(403, "Регистрация новых залов закрыта — напишите владельцу бота")
     body = await _json_body(request)
     name = service.clean_gym_name(body.get("name"))
+    if body.get("accept_terms") is not True:
+        raise ApiError(400, "Подтвердите согласие спортсменов на обработку данных")
     settings = GymSettings(config.currency, config.reminder_time, tuple(sorted(config.reminder_days)))
-    gym_id = await request.app[DB_KEY].create_gym(user.id, name, settings, _display_name(user))
+    # Залы владельцев бота — без ограничений
+    gym_id = await request.app[DB_KEY].create_gym(user.id, name, settings, _display_name(user),
+                                                  free_forever=user.id in config.admin_ids)
     if gym_id is None:
         raise ApiError(409, "Вы уже работаете в зале")
     log.info("Пользователь %s создал зал %s «%s»", user.id, gym_id, name)
@@ -345,6 +363,32 @@ async def update_gym(request: web.Request) -> web.Response:
     )
     await _audit(request, "Изменены настройки зала")
     return web.json_response({"ok": True})
+
+
+async def delete_gym(request: web.Request) -> web.Response:
+    """Удалить зал со всеми данными. Для подтверждения нужно ввести название зала."""
+    gym_id = _require_owner(request)
+    body = await _json_body(request)
+    if " ".join(str(body.get("confirm") or "").split()).lower() != request["member"]["name"].lower():
+        raise ApiError(400, "Название зала введено неверно")
+    await request.app[DB_KEY].delete_gym(gym_id)
+    log.info("Пользователь %s удалил зал %s", request["user"].id, gym_id)
+    return web.json_response({"ok": True})
+
+
+async def plan_invoice(request: web.Request) -> web.Response:
+    """Ссылка на оплату подписки звёздами Telegram (открывается через Telegram.WebApp.openInvoice)."""
+    gym_id = _require_owner(request)
+    create_invoice = request.app.get(INVOICE_KEY)
+    if create_invoice is None or config.free_athletes <= 0:
+        raise ApiError(503, "Оплата недоступна")
+    return web.json_response({"link": await create_invoice(gym_id, request["user"].id)})
+
+
+async def privacy(request: web.Request) -> web.Response:
+    html = (WEBAPP_DIR / "privacy.html").read_text(encoding="utf-8")
+    contact = config.support_contact or "владельцу бота через Telegram"
+    return web.Response(text=html.replace("{{CONTACT}}", escape(contact)), content_type="text/html")
 
 
 # ---------- обработчики: спортсмены ----------
@@ -404,6 +448,9 @@ async def get_athlete(request: web.Request) -> web.Response:
 async def create_athlete(request: web.Request) -> web.Response:
     db = request.app[DB_KEY]
     gym_id = _gym_id(request)
+    if not service.gym_plan(request["member"], service.today()).can_add:
+        raise ApiError(402, f"Бесплатно можно вести до {config.free_athletes} спортсменов. "
+                            "Владелец зала может оформить подписку: Настройки → Подписка")
     body = await _json_body(request)
     name = service.clean_name(body.get("full_name"))
     birth = service.clean_birth_date(body.get("birth_date"))
@@ -793,18 +840,23 @@ async def list_audit(request: web.Request) -> web.Response:
     ])
 
 
-def create_app(db: Database, on_gym_created=None, bot_username: str = "bot", send_file=None) -> web.Application:
+def create_app(db: Database, on_gym_created=None, bot_username: str = "bot", send_file=None,
+               create_invoice=None) -> web.Application:
     app = web.Application(middlewares=[errors_middleware, auth_middleware], client_max_size=64 * 1024)
     app[DB_KEY] = db
     app[GYM_CREATED_KEY] = on_gym_created
     app[BOT_USERNAME_KEY] = bot_username
     app[SEND_FILE_KEY] = send_file
+    app[INVOICE_KEY] = create_invoice
     app.router.add_get("/", index)
     app.router.add_get("/health", lambda _: web.Response(text="ok"))  # для проверок хостинга
+    app.router.add_get("/privacy", privacy)
     app.router.add_static("/static/", WEBAPP_DIR)
     app.router.add_get("/api/me", me)
     app.router.add_post("/api/gyms", create_gym)
     app.router.add_put("/api/gym", update_gym)
+    app.router.add_delete("/api/gym", delete_gym)
+    app.router.add_post("/api/plan/invoice", plan_invoice)
     app.router.add_get("/api/athletes", list_athletes)
     app.router.add_post("/api/athletes", create_athlete)
     app.router.add_get("/api/athletes/{id}", get_athlete)

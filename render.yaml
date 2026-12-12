@@ -24,3 +24,11 @@ services:
         value: "0,2,4"
       - key: CURRENCY
         value: сом
+      - key: FREE_ATHLETES    # бесплатно до стольких спортсменов; 0 — подписка выключена
+        value: "20"
+      - key: PLAN_PRICE_STARS # цена подписки в звёздах Telegram
+        value: "350"
+      - key: PLAN_DAYS
+        value: "30"
+      - key: SUPPORT_CONTACT  # ваш контакт для /paysupport и политики, например @username
+        sync: false
