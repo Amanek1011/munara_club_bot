@@ -6,7 +6,7 @@ from datetime import datetime
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.exceptions import TelegramAPIError
-from aiogram.filters import Command, CommandStart
+from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
     BotCommand,
     InlineKeyboardButton,
@@ -46,6 +46,43 @@ def can_create_gym(user_id: int) -> bool:
     return config.open_registration or user_id in config.admin_ids
 
 
+def display_name(user) -> str:
+    name = " ".join(filter(None, [user.first_name, user.last_name])) or str(user.id)
+    if user.username:
+        name += f" (@{user.username})"
+    return name[:100]
+
+
+@router.message(CommandStart(deep_link=True, magic=F.args.startswith("inv_")))
+async def join_by_invite(message: Message, command: CommandObject) -> None:
+    """Сотрудник открыл ссылку-приглашение t.me/<бот>?start=inv_<token>."""
+    user = message.from_user
+    status, data = await db.accept_invite(command.args[4:], user.id, display_name(user))
+    if status == "member":
+        await message.answer(
+            f"Вы уже работаете в зале «{data['gym_name']}». "
+            "Чтобы перейти в другой зал, попросите владельца удалить вас из текущего.",
+            reply_markup=app_keyboard(),
+        )
+        return
+    if status == "invalid":
+        await message.answer(
+            "Ссылка-приглашение недействительна: она уже использована, отозвана или истекла (действует 7 дней). "
+            "Попросите владельца зала прислать новую."
+        )
+        return
+    role = service.ROLE_NAMES[data["role"]]
+    await message.answer(
+        f"Готово! Вы — {role} в зале «{data['gym_name']}».\nОткройте приложение:",
+        reply_markup=app_keyboard(),
+    )
+    for owner_id in await db.owner_ids(data["gym_id"]):
+        try:
+            await bot.send_message(owner_id, f"{display_name(user)} присоединился к залу как {role}.")
+        except TelegramAPIError as e:
+            log.warning("Не удалось уведомить владельца %s: %s", owner_id, e)
+
+
 @router.message(CommandStart())
 async def start(message: Message) -> None:
     if not config.webapp_url:
@@ -77,8 +114,17 @@ async def remind_now(message: Message) -> None:
     if member is None:
         await message.answer("Сначала создайте зал: /start")
         return
-    text = service.build_reminder_text(await db.list_athletes(member["id"]), service.today())
+    athletes = visible_athletes(await db.list_athletes(member["id"]), member["role"], member["group_ids"])
+    text = service.build_reminder_text(athletes, service.today())
     await message.answer(text or "Все оплаты в порядке.", reply_markup=app_keyboard())
+
+
+def visible_athletes(athletes, role: str, group_ids) -> list:
+    """Тренер видит (и получает в напоминаниях) только свои группы."""
+    if role != "trainer":
+        return athletes
+    allowed = set(group_ids)
+    return [a for a in athletes if a["group_id"] in allowed]
 
 
 @router.message(Command("stats"), F.from_user.id.in_(config.admin_ids))
@@ -114,16 +160,17 @@ def reminder_due(now: datetime, gym) -> bool:
 
 
 async def send_gym_reminder(gym, today) -> None:
-    text = service.build_reminder_text(await db.list_athletes(gym["id"]), today)
-    if text is None:
-        log.info("Зал %s: всё оплачено, напоминание не нужно", gym["id"])
-        return
-    for user_id in await db.staff_ids(gym["id"]):
+    athletes = await db.list_athletes(gym["id"])
+    for member in await db.list_staff(gym["id"]):
+        # Каждому — свой список: тренеру только его группы
+        text = service.build_reminder_text(visible_athletes(athletes, member["role"], member["group_ids"]), today)
+        if text is None:
+            continue
         try:
-            await bot.send_message(user_id, text, reply_markup=app_keyboard())
+            await bot.send_message(member["user_id"], text, reply_markup=app_keyboard())
         except TelegramAPIError as e:
             # Например, сотрудник заблокировал бота — остальным всё равно отправляем
-            log.warning("Не удалось отправить напоминание %s: %s", user_id, e)
+            log.warning("Не удалось отправить напоминание %s: %s", member["user_id"], e)
 
 
 async def reminders_loop() -> None:
@@ -190,7 +237,8 @@ async def main() -> None:
     )
     dp.include_router(router)
 
-    app = create_app(db, on_gym_created=notify_gym_created)
+    bot_info = await bot.get_me()
+    app = create_app(db, on_gym_created=notify_gym_created, bot_username=bot_info.username)
     if config.use_webhook:
         SimpleRequestHandler(dispatcher=dp, bot=bot, secret_token=webhook_secret()).register(
             app, path=WEBHOOK_PATH

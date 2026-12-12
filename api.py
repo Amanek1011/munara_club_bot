@@ -4,6 +4,13 @@
     Authorization: tma <Telegram.WebApp.initData>
 Подпись initData проверяется токеном бота. Дальше по Telegram ID ищется зал пользователя:
 все запросы к данным выполняются только в его зале (gym_id), чужие данные недоступны.
+
+Права по ролям:
+  * владелец (owner)        — всё: доход, настройки зала, сотрудники, приглашения, журнал;
+  * администратор (admin)   — спортсмены, оплаты, заморозки, группы;
+  * тренер (trainer)        — только спортсмены своих групп: оплаты и заморозки, добавление
+                              в свои группы. Не удаляет спортсменов и не меняет группы.
+Чужое (другой зал или не своя группа у тренера) выглядит как «не найдено» (404).
 """
 import logging
 from datetime import date, datetime, timedelta, timezone
@@ -25,6 +32,10 @@ INIT_DATA_MAX_AGE = timedelta(hours=24)
 DB_KEY = web.AppKey("db", Database)
 # Необязательный обработчик «создан новый зал» (бот уведомляет владельцев бота)
 GYM_CREATED_KEY = web.AppKey("on_gym_created", object)
+# Имя бота без @ — для ссылок-приглашений t.me/<бот>?start=inv_…
+BOT_USERNAME_KEY = web.AppKey("bot_username", str)
+
+MANAGERS = ("owner", "admin")
 
 
 class ApiError(Exception):
@@ -81,10 +92,17 @@ async def auth_middleware(request: web.Request, handler):
 
     request["user"] = data.user
     # Зал и роль пользователя (None — он ещё не создал зал и ни в одном не работает)
-    request["member"] = await request.app[DB_KEY].get_membership(data.user.id)
+    member = await request.app[DB_KEY].get_membership(data.user.id)
+    if member is not None and member["staff_name"] != _display_name(data.user):
+        # Имя для списка сотрудников и журнала: обновляем, если сменилось в Telegram
+        # (у владельцев, перенесённых из старой версии, его ещё нет)
+        await request.app[DB_KEY].set_staff_name(data.user.id, _display_name(data.user))
+        member = await request.app[DB_KEY].get_membership(data.user.id)
+    request["member"] = member
     return await handler(request)
 
 
+# ---------- права ----------
 def _gym_id(request: web.Request) -> int:
     """id зала текущего пользователя; без зала доступ к данным запрещён."""
     member = request["member"]
@@ -93,11 +111,46 @@ def _gym_id(request: web.Request) -> int:
     return member["id"]
 
 
-def _require_owner(request: web.Request) -> int:
+def _require_role(request: web.Request, *roles: str) -> int:
     gym_id = _gym_id(request)
-    if request["member"]["role"] != "owner":
-        raise ApiError(403, "Менять настройки зала может только владелец")
+    if request["member"]["role"] not in roles:
+        raise ApiError(403, "Недостаточно прав")
     return gym_id
+
+
+def _require_owner(request: web.Request) -> int:
+    return _require_role(request, "owner")
+
+
+def _trainer_groups(request: web.Request) -> set[int] | None:
+    """Группы тренера; None — ограничений нет (владелец, администратор)."""
+    member = request["member"]
+    return set(member["group_ids"]) if member["role"] == "trainer" else None
+
+
+def _visible(request: web.Request, group_id: int | None) -> bool:
+    allowed = _trainer_groups(request)
+    return allowed is None or group_id in allowed
+
+
+async def _athlete(request: web.Request, athlete_id: int) -> dict:
+    """Спортсмен зала, доступный текущему сотруднику, иначе 404."""
+    row = await request.app[DB_KEY].get_athlete(_gym_id(request), athlete_id)
+    if row is None or not _visible(request, row["group_id"]):
+        raise ApiError(404, "Спортсмен не найден")
+    return row
+
+
+def _display_name(user) -> str:
+    name = " ".join(filter(None, [user.first_name, user.last_name])) or str(user.id)
+    if user.username:
+        name += f" (@{user.username})"
+    return name[:100]
+
+
+async def _audit(request: web.Request, action: str) -> None:
+    member, user = request["member"], request["user"]
+    await request.app[DB_KEY].add_audit(member["id"], user.id, member["staff_name"] or _display_name(user), action)
 
 
 # ---------- сериализация ----------
@@ -107,6 +160,10 @@ def _iso(d: date | None) -> str | None:
 
 def _amount(a: Decimal | None) -> float | None:
     return float(a) if a is not None else None
+
+
+def _money(a: Decimal | None, request) -> str:
+    return f" · {a.normalize():f} {request['member']['currency']}" if a is not None else ""
 
 
 def _freeze_json(f: service.Freeze | None, on: date) -> dict | None:
@@ -144,6 +201,7 @@ def _gym_json(member) -> dict | None:
         "id": member["id"],
         "name": member["name"],
         "role": member["role"],
+        "group_ids": sorted(member["group_ids"]),
         "currency": member["currency"],
         "reminder_time": member["reminder_time"].strftime("%H:%M"),
         "reminder_days": sorted(member["reminder_days"]),
@@ -152,6 +210,10 @@ def _gym_json(member) -> dict | None:
 
 def _group_json(row) -> dict:
     return {"id": row["id"], "name": row["name"], "athletes": row["athletes"]}
+
+
+def _invite_link(request: web.Request, token: str) -> str:
+    return f"https://t.me/{request.app[BOT_USERNAME_KEY]}?start=inv_{token}"
 
 
 async def _json_body(request: web.Request) -> dict:
@@ -171,14 +233,31 @@ def _int_param(request: web.Request, name: str) -> int:
         raise ApiError(400, "Некорректный id")
 
 
-async def _clean_group(db: Database, gym_id: int, value) -> int | None:
+async def _clean_group(request: web.Request, value) -> int | None:
+    """Группа спортсмена: должна быть в этом зале, а у тренера — одной из его групп."""
     group_id = service.clean_group_id(value)
-    if group_id is not None and not await db.group_exists(gym_id, group_id):
+    allowed = _trainer_groups(request)
+    if allowed is not None and group_id not in allowed:
+        raise ApiError(400, "Тренер может записывать спортсменов только в свои группы")
+    if group_id is not None and not await request.app[DB_KEY].group_exists(_gym_id(request), group_id):
         raise ApiError(400, "Группа не найдена — обновите приложение")
     return group_id
 
 
-# ---------- обработчики ----------
+async def _clean_staff_groups(request: web.Request, role: str, value) -> list[int]:
+    if role != "trainer":
+        return []
+    group_ids = service.clean_id_list(value)
+    if not group_ids:
+        raise service.ValidationError("Выберите хотя бы одну группу тренера")
+    gym_id = _gym_id(request)
+    for gid in group_ids:
+        if not await request.app[DB_KEY].group_exists(gym_id, gid):
+            raise ApiError(400, "Группа не найдена — обновите приложение")
+    return group_ids
+
+
+# ---------- обработчики: зал ----------
 async def index(request: web.Request) -> web.FileResponse:
     return web.FileResponse(WEBAPP_DIR / "index.html")
 
@@ -203,7 +282,7 @@ async def create_gym(request: web.Request) -> web.Response:
     body = await _json_body(request)
     name = service.clean_gym_name(body.get("name"))
     settings = GymSettings(config.currency, config.reminder_time, tuple(sorted(config.reminder_days)))
-    gym_id = await request.app[DB_KEY].create_gym(user.id, name, settings)
+    gym_id = await request.app[DB_KEY].create_gym(user.id, name, settings, _display_name(user))
     if gym_id is None:
         raise ApiError(409, "Вы уже работаете в зале")
     log.info("Пользователь %s создал зал %s «%s»", user.id, gym_id, name)
@@ -223,16 +302,19 @@ async def update_gym(request: web.Request) -> web.Response:
         service.clean_time(body.get("reminder_time")),
         service.clean_weekdays(body.get("reminder_days")),
     )
+    await _audit(request, "Изменены настройки зала")
     return web.json_response({"ok": True})
 
 
+# ---------- обработчики: спортсмены ----------
 async def list_athletes(request: web.Request) -> web.Response:
     db = request.app[DB_KEY]
     gym_id = _gym_id(request)
     on = service.today()
-    athletes = [_athlete_json(r, on) for r in await db.list_athletes(gym_id)]
-    groups = [_group_json(g) for g in await db.list_groups(gym_id)]
-    income = await db.month_income(gym_id, on.replace(day=1), on)
+    athletes = [_athlete_json(r, on) for r in await db.list_athletes(gym_id) if _visible(request, r["group_id"])]
+    groups = [_group_json(g) for g in await db.list_groups(gym_id) if _visible(request, g["id"])]
+    # Доход за месяц видит только владелец
+    income = await db.month_income(gym_id, on.replace(day=1), on) if request["member"]["role"] == "owner" else None
     return web.json_response({
         "today": on.isoformat(),
         "currency": request["member"]["currency"],
@@ -246,9 +328,7 @@ async def get_athlete(request: web.Request) -> web.Response:
     db = request.app[DB_KEY]
     gym_id = _gym_id(request)
     athlete_id = _int_param(request, "id")
-    row = await db.get_athlete(gym_id, athlete_id)
-    if row is None:
-        raise ApiError(404, "Спортсмен не найден")
+    row = await _athlete(request, athlete_id)
     on = service.today()
     data = _athlete_json(row, on)
     data["freezes"] = [_freeze_json(f, on) for f in row["freezes"]]
@@ -272,12 +352,13 @@ async def create_athlete(request: web.Request) -> web.Response:
     body = await _json_body(request)
     name = service.clean_name(body.get("full_name"))
     birth = service.clean_birth_date(body.get("birth_date"))
-    group_id = await _clean_group(db, gym_id, body.get("group_id"))
+    group_id = await _clean_group(request, body.get("group_id"))
     paid_on = service.clean_paid_on(body["paid_on"]) if body.get("paid_on") else None
     amount = service.clean_amount(body.get("amount")) if paid_on else None
 
     athlete_id = await db.add_athlete(gym_id, name, birth, group_id, paid_on, amount)
-    log.info("Пользователь %s добавил спортсмена %s (%s)", request["user"].id, athlete_id, name)
+    await _audit(request, f"Добавлен спортсмен {name}"
+                 + (f", оплата с {service.fmt_date(paid_on)}{_money(amount, request)}" if paid_on else ""))
     return web.json_response({"id": athlete_id}, status=201)
 
 
@@ -285,29 +366,35 @@ async def update_athlete(request: web.Request) -> web.Response:
     db = request.app[DB_KEY]
     gym_id = _gym_id(request)
     athlete_id = _int_param(request, "id")
+    old = await _athlete(request, athlete_id)
     body = await _json_body(request)
     name = service.clean_name(body.get("full_name"))
     birth = service.clean_birth_date(body.get("birth_date"))
-    group_id = await _clean_group(db, gym_id, body.get("group_id"))
+    group_id = await _clean_group(request, body.get("group_id"))
     if not await db.update_athlete(gym_id, athlete_id, name, birth, group_id):
         raise ApiError(404, "Спортсмен не найден")
+    await _audit(request, f"Изменены данные: {old['full_name']}"
+                 + (f" → {name}" if name != old["full_name"] else ""))
     return web.json_response({"ok": True})
 
 
 async def delete_athlete(request: web.Request) -> web.Response:
-    db = request.app[DB_KEY]
+    gym_id = _require_role(request, *MANAGERS)
     athlete_id = _int_param(request, "id")
-    if not await db.delete_athlete(_gym_id(request), athlete_id):
+    row = await _athlete(request, athlete_id)
+    if not await request.app[DB_KEY].delete_athlete(gym_id, athlete_id):
         raise ApiError(404, "Спортсмен не найден")
-    log.info("Пользователь %s удалил спортсмена %s", request["user"].id, athlete_id)
+    await _audit(request, f"Удалён спортсмен {row['full_name']}")
     return web.json_response({"ok": True})
 
 
+# ---------- обработчики: оплаты ----------
 async def renew_athlete(request: web.Request) -> web.Response:
     """Кнопка «Оплатил»: +1 месяц к текущему сроку, дата цикла не сбивается."""
     db = request.app[DB_KEY]
     gym_id = _gym_id(request)
     athlete_id = _int_param(request, "id")
+    row = await _athlete(request, athlete_id)
     body = await _json_body(request) if request.can_read_body else {}
     if "amount" in body:
         amount = service.clean_amount(body["amount"])
@@ -317,10 +404,12 @@ async def renew_athlete(request: web.Request) -> web.Response:
     if result is None:
         raise ApiError(404, "Спортсмен не найден")
     payment_id, period_start = result
+    paid_until = service.add_months(period_start, service.PAID_MONTHS)
+    await _audit(request, f"Оплата: {row['full_name']}, до {service.fmt_date(paid_until)}{_money(amount, request)}")
     return web.json_response({
         "id": payment_id,
         "period_start": _iso(period_start),
-        "paid_until": _iso(service.add_months(period_start, service.PAID_MONTHS)),
+        "paid_until": _iso(paid_until),
     }, status=201)
 
 
@@ -328,6 +417,7 @@ async def create_payment(request: web.Request) -> web.Response:
     """Оплата с выбранным началом периода (например, чтобы сдвинуть цикл после перерыва)."""
     db = request.app[DB_KEY]
     athlete_id = _int_param(request, "id")
+    row = await _athlete(request, athlete_id)
     body = await _json_body(request)
     if body.get("period_start"):
         period_start = service.clean_period_start(body["period_start"])
@@ -339,82 +429,192 @@ async def create_payment(request: web.Request) -> web.Response:
     payment_id = await db.add_payment(_gym_id(request), athlete_id, paid_on, period_start, amount)
     if payment_id is None:
         raise ApiError(404, "Спортсмен не найден")
+    await _audit(request, f"Оплата: {row['full_name']}, месяц с {service.fmt_date(period_start)}"
+                          f"{_money(amount, request)}")
     return web.json_response({"id": payment_id}, status=201)
 
 
 async def delete_payment(request: web.Request) -> web.Response:
     db = request.app[DB_KEY]
+    gym_id = _gym_id(request)
     payment_id = _int_param(request, "id")
-    if await db.delete_payment(_gym_id(request), payment_id) is None:
+    owner = await db.payment_owner(gym_id, payment_id)
+    if owner is None or not _visible(request, owner["group_id"]):
         raise ApiError(404, "Оплата не найдена")
+    if await db.delete_payment(gym_id, payment_id) is None:
+        raise ApiError(404, "Оплата не найдена")
+    await _audit(request, f"Удалена оплата: {owner['full_name']}, месяц с {service.fmt_date(owner['period_start'])}")
     return web.json_response({"ok": True})
 
 
-# ---------- заморозки ----------
+# ---------- обработчики: заморозки ----------
 async def create_freeze(request: web.Request) -> web.Response:
     """Заморозить абонемент: {start, end} — end (день возвращения) можно не указывать."""
     db = request.app[DB_KEY]
     athlete_id = _int_param(request, "id")
+    row = await _athlete(request, athlete_id)
     body = await _json_body(request)
     start = service.parse_date(body.get("start"), "дату начала заморозки")
     end = service.parse_date(body.get("end"), "дату возвращения", required=False)
     freeze_id = await db.add_freeze(_gym_id(request), athlete_id, start, end, service.today())
     if freeze_id is None:
         raise ApiError(404, "Спортсмен не найден")
-    log.info("Пользователь %s заморозил спортсмена %s: %s — %s", request["user"].id, athlete_id, start, end)
+    await _audit(request, f"Заморозка: {row['full_name']}, с {service.fmt_date(start)}"
+                          + (f" по {service.fmt_date(end)}" if end else " без даты"))
     return web.json_response({"id": freeze_id}, status=201)
+
+
+async def _freeze_owner(request: web.Request, freeze_id: int):
+    owner = await request.app[DB_KEY].freeze_owner(_gym_id(request), freeze_id)
+    if owner is None or not _visible(request, owner["group_id"]):
+        raise ApiError(404, "Заморозка не найдена")
+    return owner
 
 
 async def stop_freeze(request: web.Request) -> web.Response:
     """Разморозить сегодня."""
-    if await request.app[DB_KEY].stop_freeze(_gym_id(request), _int_param(request, "id"), service.today()) is None:
+    freeze_id = _int_param(request, "id")
+    owner = await _freeze_owner(request, freeze_id)
+    if await request.app[DB_KEY].stop_freeze(_gym_id(request), freeze_id, service.today()) is None:
         raise ApiError(404, "Заморозка не найдена")
+    await _audit(request, f"Разморожен: {owner['full_name']}")
     return web.json_response({"ok": True})
 
 
 async def delete_freeze(request: web.Request) -> web.Response:
-    if await request.app[DB_KEY].delete_freeze(_gym_id(request), _int_param(request, "id")) is None:
+    freeze_id = _int_param(request, "id")
+    owner = await _freeze_owner(request, freeze_id)
+    if await request.app[DB_KEY].delete_freeze(_gym_id(request), freeze_id) is None:
         raise ApiError(404, "Заморозка не найдена")
+    await _audit(request, f"Удалена заморозка: {owner['full_name']}, с {service.fmt_date(owner['start_date'])}")
     return web.json_response({"ok": True})
 
 
-# ---------- группы ----------
+# ---------- обработчики: группы ----------
 async def list_groups(request: web.Request) -> web.Response:
-    return web.json_response([_group_json(g) for g in await request.app[DB_KEY].list_groups(_gym_id(request))])
+    groups = await request.app[DB_KEY].list_groups(_gym_id(request))
+    return web.json_response([_group_json(g) for g in groups if _visible(request, g["id"])])
 
 
 async def create_group(request: web.Request) -> web.Response:
+    gym_id = _require_role(request, *MANAGERS)
     body = await _json_body(request)
     name = service.clean_group_name(body.get("name"))
-    group_id = await request.app[DB_KEY].add_group(_gym_id(request), name)
+    group_id = await request.app[DB_KEY].add_group(gym_id, name)
     if group_id is None:
         raise ApiError(409, "Группа с таким названием уже есть")
+    await _audit(request, f"Создана группа {name}")
     return web.json_response({"id": group_id}, status=201)
 
 
 async def rename_group(request: web.Request) -> web.Response:
+    gym_id = _require_role(request, *MANAGERS)
     group_id = _int_param(request, "id")
     body = await _json_body(request)
     name = service.clean_group_name(body.get("name"))
-    result = await request.app[DB_KEY].rename_group(_gym_id(request), group_id, name)
+    result = await request.app[DB_KEY].rename_group(gym_id, group_id, name)
     if result is None:
         raise ApiError(409, "Группа с таким названием уже есть")
     if not result:
         raise ApiError(404, "Группа не найдена")
+    await _audit(request, f"Группа переименована в {name}")
     return web.json_response({"ok": True})
 
 
 async def delete_group(request: web.Request) -> web.Response:
+    gym_id = _require_role(request, *MANAGERS)
     group_id = _int_param(request, "id")
-    if not await request.app[DB_KEY].delete_group(_gym_id(request), group_id):
+    if not await request.app[DB_KEY].delete_group(gym_id, group_id):
         raise ApiError(404, "Группа не найдена")
+    await _audit(request, "Удалена группа")
     return web.json_response({"ok": True})
 
 
-def create_app(db: Database, on_gym_created=None) -> web.Application:
+# ---------- обработчики: сотрудники и приглашения (владелец) ----------
+async def list_staff(request: web.Request) -> web.Response:
+    db = request.app[DB_KEY]
+    gym_id = _require_owner(request)
+    staff = [
+        {"user_id": s["user_id"], "name": s["name"] or f"ID {s['user_id']}", "role": s["role"],
+         "group_ids": sorted(s["group_ids"]), "me": s["user_id"] == request["user"].id}
+        for s in await db.list_staff(gym_id)
+    ]
+    invites = [
+        {"token": i["token"], "role": i["role"], "group_ids": sorted(i["group_ids"]),
+         "expires_at": i["expires_at"].isoformat(), "link": _invite_link(request, i["token"])}
+        for i in await db.list_invites(gym_id)
+    ]
+    return web.json_response({"staff": staff, "invites": invites})
+
+
+async def _staff_name(request: web.Request, gym_id: int, user_id: int) -> str:
+    for s in await request.app[DB_KEY].list_staff(gym_id):
+        if s["user_id"] == user_id:
+            return s["name"] or f"ID {user_id}"
+    raise ApiError(404, "Сотрудник не найден")
+
+
+async def update_staff(request: web.Request) -> web.Response:
+    gym_id = _require_owner(request)
+    user_id = _int_param(request, "user_id")
+    name = await _staff_name(request, gym_id, user_id)
+    body = await _json_body(request)
+    role = service.clean_role(body.get("role"))
+    group_ids = await _clean_staff_groups(request, role, body.get("group_ids"))
+    result = await request.app[DB_KEY].update_staff(gym_id, user_id, role, group_ids)
+    if result == "not_found":
+        raise ApiError(404, "Сотрудник не найден")
+    if result == "last_owner":
+        raise ApiError(409, "В зале должен остаться хотя бы один владелец")
+    await _audit(request, f"{name}: роль «{service.ROLE_NAMES[role]}»")
+    return web.json_response({"ok": True})
+
+
+async def remove_staff(request: web.Request) -> web.Response:
+    gym_id = _require_owner(request)
+    user_id = _int_param(request, "user_id")
+    name = await _staff_name(request, gym_id, user_id)
+    result = await request.app[DB_KEY].remove_staff(gym_id, user_id)
+    if result == "not_found":
+        raise ApiError(404, "Сотрудник не найден")
+    if result == "last_owner":
+        raise ApiError(409, "В зале должен остаться хотя бы один владелец")
+    await _audit(request, f"{name} удалён из зала")
+    return web.json_response({"ok": True})
+
+
+async def create_invite(request: web.Request) -> web.Response:
+    gym_id = _require_owner(request)
+    body = await _json_body(request)
+    role = service.clean_role(body.get("role"), allowed=("admin", "trainer"))
+    group_ids = await _clean_staff_groups(request, role, body.get("group_ids"))
+    token = await request.app[DB_KEY].create_invite(gym_id, role, group_ids, request["user"].id)
+    await _audit(request, f"Создано приглашение: {service.ROLE_NAMES[role]}")
+    return web.json_response({"token": token, "link": _invite_link(request, token)}, status=201)
+
+
+async def revoke_invite(request: web.Request) -> web.Response:
+    gym_id = _require_owner(request)
+    if not await request.app[DB_KEY].revoke_invite(gym_id, request.match_info["token"]):
+        raise ApiError(404, "Приглашение не найдено или уже использовано")
+    return web.json_response({"ok": True})
+
+
+async def list_audit(request: web.Request) -> web.Response:
+    gym_id = _require_owner(request)
+    rows = await request.app[DB_KEY].list_audit(gym_id)
+    return web.json_response([
+        {"id": r["id"], "actor": r["actor"] or f"ID {r['user_id']}", "action": r["action"],
+         "at": r["created_at"].astimezone(config.tz).strftime("%d.%m.%Y %H:%M")}
+        for r in rows
+    ])
+
+
+def create_app(db: Database, on_gym_created=None, bot_username: str = "bot") -> web.Application:
     app = web.Application(middlewares=[errors_middleware, auth_middleware], client_max_size=64 * 1024)
     app[DB_KEY] = db
     app[GYM_CREATED_KEY] = on_gym_created
+    app[BOT_USERNAME_KEY] = bot_username
     app.router.add_get("/", index)
     app.router.add_get("/health", lambda _: web.Response(text="ok"))  # для проверок хостинга
     app.router.add_static("/static/", WEBAPP_DIR)
@@ -436,4 +636,10 @@ def create_app(db: Database, on_gym_created=None) -> web.Application:
     app.router.add_post("/api/groups", create_group)
     app.router.add_put("/api/groups/{id}", rename_group)
     app.router.add_delete("/api/groups/{id}", delete_group)
+    app.router.add_get("/api/staff", list_staff)
+    app.router.add_put("/api/staff/{user_id}", update_staff)
+    app.router.add_delete("/api/staff/{user_id}", remove_staff)
+    app.router.add_post("/api/invites", create_invite)
+    app.router.add_delete("/api/invites/{token}", revoke_invite)
+    app.router.add_get("/api/audit", list_audit)
     return app

@@ -6,7 +6,12 @@
 так один зал не может ни увидеть, ни изменить данные другого, даже подобрав чужой id.
 
 Сотрудники (staff) — пользователи Telegram, привязанные к залу. Пока один пользователь
-работает в одном зале.
+работает в одном зале. Роли:
+  * owner   — владелец: всё, включая доход, настройки, сотрудников и журнал;
+  * admin   — администратор: спортсмены, оплаты, заморозки, группы;
+  * trainer — тренер: только спортсмены своих групп (staff.group_ids).
+Новые сотрудники приходят по одноразовым ссылкам-приглашениям (invites).
+Важные действия записываются в журнал (audit_log).
 
 ID спортсменов стабильны и никогда не перенумеровываются.
 Каждая оплата — отдельная запись в payments (история):
@@ -17,8 +22,9 @@ _sync_last_payment() в той же транзакции. Срок «оплач�
 + дни заморозок этого месяца (таблица freezes, расчёт в service.paid_until).
 """
 import logging
+import secrets
 from dataclasses import dataclass
-from datetime import date, time
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 
 import asyncpg
@@ -44,10 +50,40 @@ CREATE TABLE IF NOT EXISTS gyms (
 CREATE TABLE IF NOT EXISTS staff (
     user_id    BIGINT PRIMARY KEY,
     gym_id     INTEGER NOT NULL REFERENCES gyms(id) ON DELETE CASCADE,
-    role       VARCHAR(10) NOT NULL DEFAULT 'owner' CHECK (role IN ('owner', 'admin')),
+    role       VARCHAR(10) NOT NULL DEFAULT 'owner',
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS staff_gym_idx ON staff (gym_id);
+ALTER TABLE staff ADD COLUMN IF NOT EXISTS name VARCHAR(100);
+-- Группы тренера (для остальных ролей не используется)
+ALTER TABLE staff ADD COLUMN IF NOT EXISTS group_ids INTEGER[] NOT NULL DEFAULT '{}';
+ALTER TABLE staff DROP CONSTRAINT IF EXISTS staff_role_check;
+ALTER TABLE staff ADD CONSTRAINT staff_role_check CHECK (role IN ('owner', 'admin', 'trainer'));
+
+-- Одноразовые ссылки-приглашения сотрудников
+CREATE TABLE IF NOT EXISTS invites (
+    token      VARCHAR(32) PRIMARY KEY,
+    gym_id     INTEGER NOT NULL REFERENCES gyms(id) ON DELETE CASCADE,
+    role       VARCHAR(10) NOT NULL CHECK (role IN ('admin', 'trainer')),
+    group_ids  INTEGER[] NOT NULL DEFAULT '{}',
+    created_by BIGINT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at TIMESTAMPTZ NOT NULL,
+    used_by    BIGINT,
+    used_at    TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS invites_gym_idx ON invites (gym_id);
+
+-- Журнал действий: кто и что сделал
+CREATE TABLE IF NOT EXISTS audit_log (
+    id         BIGSERIAL PRIMARY KEY,
+    gym_id     INTEGER NOT NULL REFERENCES gyms(id) ON DELETE CASCADE,
+    user_id    BIGINT,
+    actor      VARCHAR(100),
+    action     TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS audit_gym_idx ON audit_log (gym_id, id DESC);
 
 -- Группы. Таблица могла остаться от прошлой версии бота — приводим её к нужному виду
 CREATE TABLE IF NOT EXISTS groups (
@@ -185,21 +221,23 @@ class Database:
         )
 
     async def get_membership(self, user_id: int) -> asyncpg.Record | None:
-        """Зал пользователя и его роль, или None, если он ни в одном зале."""
+        """Зал пользователя, его роль и группы (для тренера), или None, если он ни в одном зале."""
         return await self.pool.fetchrow(
-            f"SELECT {GYM_COLUMNS}, s.role FROM staff s JOIN gyms g ON g.id = s.gym_id WHERE s.user_id = $1",
+            f"""SELECT {GYM_COLUMNS}, s.role, s.group_ids, s.name AS staff_name
+                FROM staff s JOIN gyms g ON g.id = s.gym_id WHERE s.user_id = $1""",
             user_id,
         )
 
-    async def create_gym(self, user_id: int, name: str, settings: GymSettings) -> int | None:
+    async def create_gym(self, user_id: int, name: str, settings: GymSettings,
+                         staff_name: str | None = None) -> int | None:
         """Создаёт зал, пользователь становится владельцем. None — он уже работает в зале."""
         try:
             async with self.pool.acquire() as conn, conn.transaction():
                 gym_id = await self._insert_gym(conn, name, settings, user_id)
                 added = await conn.fetchval(
-                    """INSERT INTO staff (user_id, gym_id, role) VALUES ($1, $2, 'owner')
+                    """INSERT INTO staff (user_id, gym_id, role, name) VALUES ($1, $2, 'owner', $3)
                        ON CONFLICT (user_id) DO NOTHING RETURNING user_id""",
-                    user_id, gym_id,
+                    user_id, gym_id, staff_name,
                 )
                 if added is None:
                     raise _AlreadyMember()  # откатывает транзакцию: лишний зал не создаётся
@@ -221,6 +259,135 @@ class Database:
     async def staff_ids(self, gym_id: int) -> list[int]:
         rows = await self.pool.fetch("SELECT user_id FROM staff WHERE gym_id = $1", gym_id)
         return [r["user_id"] for r in rows]
+
+    async def set_staff_name(self, user_id: int, name: str) -> None:
+        await self.pool.execute("UPDATE staff SET name = $2 WHERE user_id = $1", user_id, name)
+
+    async def owner_ids(self, gym_id: int) -> list[int]:
+        rows = await self.pool.fetch("SELECT user_id FROM staff WHERE gym_id = $1 AND role = 'owner'", gym_id)
+        return [r["user_id"] for r in rows]
+
+    async def list_staff(self, gym_id: int) -> list[asyncpg.Record]:
+        return await self.pool.fetch(
+            """SELECT user_id, name, role, group_ids, created_at FROM staff WHERE gym_id = $1
+               ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, created_at""",
+            gym_id,
+        )
+
+    async def _owner_guard(self, conn, gym_id: int, user_id: int, new_role: str | None) -> str | None:
+        """Проверка «не остаться без владельца». new_role=None — сотрудника удаляют."""
+        row = await conn.fetchrow(
+            "SELECT role FROM staff WHERE gym_id = $1 AND user_id = $2 FOR UPDATE", gym_id, user_id
+        )
+        if row is None:
+            return "not_found"
+        if row["role"] == "owner" and new_role != "owner":
+            owners = await conn.fetchval(
+                "SELECT COUNT(*) FROM staff WHERE gym_id = $1 AND role = 'owner'", gym_id
+            )
+            if owners <= 1:
+                return "last_owner"
+        return None
+
+    async def update_staff(self, gym_id: int, user_id: int, role: str, group_ids: list[int]) -> str:
+        """'ok' | 'not_found' | 'last_owner' (нельзя разжаловать единственного владельца)."""
+        async with self.pool.acquire() as conn, conn.transaction():
+            await conn.execute("SELECT 1 FROM gyms WHERE id = $1 FOR UPDATE", gym_id)  # по очереди
+            problem = await self._owner_guard(conn, gym_id, user_id, role)
+            if problem:
+                return problem
+            await conn.execute(
+                "UPDATE staff SET role = $3, group_ids = $4 WHERE gym_id = $1 AND user_id = $2",
+                gym_id, user_id, role, group_ids if role == "trainer" else [],
+            )
+            return "ok"
+
+    async def remove_staff(self, gym_id: int, user_id: int) -> str:
+        """'ok' | 'not_found' | 'last_owner'."""
+        async with self.pool.acquire() as conn, conn.transaction():
+            await conn.execute("SELECT 1 FROM gyms WHERE id = $1 FOR UPDATE", gym_id)
+            problem = await self._owner_guard(conn, gym_id, user_id, None)
+            if problem:
+                return problem
+            await conn.execute("DELETE FROM staff WHERE gym_id = $1 AND user_id = $2", gym_id, user_id)
+            return "ok"
+
+    # ---------- приглашения ----------
+    async def create_invite(self, gym_id: int, role: str, group_ids: list[int], created_by: int,
+                            days: int = 7) -> str:
+        token = secrets.token_urlsafe(12)  # 16 символов: годится для ссылки t.me/бот?start=…
+        await self.pool.execute(
+            """INSERT INTO invites (token, gym_id, role, group_ids, created_by, expires_at)
+               VALUES ($1, $2, $3, $4, $5, $6)""",
+            token, gym_id, role, group_ids if role == "trainer" else [], created_by,
+            datetime.now(timezone.utc) + timedelta(days=days),
+        )
+        return token
+
+    async def list_invites(self, gym_id: int) -> list[asyncpg.Record]:
+        """Действующие приглашения: не использованы и не истекли."""
+        return await self.pool.fetch(
+            """SELECT token, role, group_ids, expires_at FROM invites
+               WHERE gym_id = $1 AND used_at IS NULL AND expires_at > now() ORDER BY created_at DESC""",
+            gym_id,
+        )
+
+    async def revoke_invite(self, gym_id: int, token: str) -> bool:
+        result = await self.pool.execute(
+            "DELETE FROM invites WHERE gym_id = $1 AND token = $2 AND used_at IS NULL", gym_id, token
+        )
+        return result != "DELETE 0"
+
+    async def accept_invite(self, token: str, user_id: int, name: str) -> tuple[str, asyncpg.Record | None]:
+        """Сотрудник открыл ссылку. Возвращает (статус, данные):
+        'ok' — добавлен (данные: gym_id, gym_name, role);
+        'member' — уже работает в зале (данные: его зал);
+        'invalid' — ссылки нет, она использована или истекла."""
+        async with self.pool.acquire() as conn, conn.transaction():
+            current = await conn.fetchrow(
+                """SELECT g.id AS gym_id, g.name AS gym_name, s.role FROM staff s
+                   JOIN gyms g ON g.id = s.gym_id WHERE s.user_id = $1""",
+                user_id,
+            )
+            if current is not None:
+                return "member", current
+            inv = await conn.fetchrow(
+                """SELECT i.gym_id, i.role, i.group_ids, g.name AS gym_name
+                   FROM invites i JOIN gyms g ON g.id = i.gym_id
+                   WHERE i.token = $1 AND i.used_at IS NULL AND i.expires_at > now()
+                   FOR UPDATE OF i""",
+                token,
+            )
+            if inv is None:
+                return "invalid", None
+            await conn.execute(
+                "INSERT INTO staff (user_id, gym_id, role, group_ids, name) VALUES ($1, $2, $3, $4, $5)",
+                user_id, inv["gym_id"], inv["role"], inv["group_ids"], name,
+            )
+            await conn.execute(
+                "UPDATE invites SET used_by = $2, used_at = now() WHERE token = $1", token, user_id
+            )
+            await self._add_audit(conn, inv["gym_id"], user_id, name,
+                                  f"Присоединился как {service.ROLE_NAMES[inv['role']]}")
+            return "ok", inv
+
+    # ---------- журнал ----------
+    @staticmethod
+    async def _add_audit(conn, gym_id: int, user_id: int | None, actor: str | None, action: str) -> None:
+        await conn.execute(
+            "INSERT INTO audit_log (gym_id, user_id, actor, action) VALUES ($1, $2, $3, $4)",
+            gym_id, user_id, actor, action,
+        )
+
+    async def add_audit(self, gym_id: int, user_id: int | None, actor: str | None, action: str) -> None:
+        await self._add_audit(self.pool, gym_id, user_id, actor, action)
+
+    async def list_audit(self, gym_id: int, limit: int = 200) -> list[asyncpg.Record]:
+        return await self.pool.fetch(
+            """SELECT id, user_id, actor, action, created_at FROM audit_log
+               WHERE gym_id = $1 ORDER BY id DESC LIMIT $2""",
+            gym_id, limit,
+        )
 
     async def stats(self) -> asyncpg.Record:
         """Сводка для владельца бота."""
@@ -266,9 +433,17 @@ class Database:
 
     async def delete_group(self, gym_id: int, group_id: int) -> bool:
         # Спортсмены группы не удаляются: group_id станет NULL (ON DELETE SET NULL)
-        result = await self.pool.execute(
-            "DELETE FROM groups WHERE group_id = $1 AND gym_id = $2", group_id, gym_id
-        )
+        async with self.pool.acquire() as conn, conn.transaction():
+            result = await conn.execute(
+                "DELETE FROM groups WHERE group_id = $1 AND gym_id = $2", group_id, gym_id
+            )
+            # Убираем группу из списков тренеров и приглашений
+            await conn.execute(
+                "UPDATE staff SET group_ids = array_remove(group_ids, $2) WHERE gym_id = $1", gym_id, group_id
+            )
+            await conn.execute(
+                "UPDATE invites SET group_ids = array_remove(group_ids, $2) WHERE gym_id = $1", gym_id, group_id
+            )
         return result != "DELETE 0"
 
     # ---------- спортсмены ----------
@@ -429,6 +604,21 @@ class Database:
             if athlete_id is not None:
                 await self._sync_last_payment(conn, athlete_id)
         return athlete_id
+
+    async def payment_owner(self, gym_id: int, payment_id: int) -> asyncpg.Record | None:
+        """Чья это оплата (для проверки прав и журнала)."""
+        return await self.pool.fetchrow(
+            """SELECT a.id, a.full_name, a.group_id, p.period_start
+               FROM payments p JOIN athletes a ON a.id = p.athlete_id WHERE p.id = $1 AND a.gym_id = $2""",
+            payment_id, gym_id,
+        )
+
+    async def freeze_owner(self, gym_id: int, freeze_id: int) -> asyncpg.Record | None:
+        return await self.pool.fetchrow(
+            """SELECT a.id, a.full_name, a.group_id, f.start_date, f.end_date
+               FROM freezes f JOIN athletes a ON a.id = f.athlete_id WHERE f.id = $1 AND a.gym_id = $2""",
+            freeze_id, gym_id,
+        )
 
     async def month_income(self, gym_id: int, first_day: date, last_day: date) -> Decimal:
         return await self.pool.fetchval(

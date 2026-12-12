@@ -204,6 +204,26 @@ def clean_amount(value) -> Decimal | None:
     return amount.quantize(Decimal("0.01"))
 
 
+ROLE_NAMES = {"owner": "владелец", "admin": "администратор", "trainer": "тренер"}
+
+
+def clean_role(value, allowed=("owner", "admin", "trainer")) -> str:
+    if value not in allowed:
+        raise ValidationError("Выберите роль")
+    return value
+
+
+def clean_id_list(value) -> list[int]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValidationError("Некорректный список групп")
+    try:
+        return sorted({int(v) for v in value})
+    except (TypeError, ValueError):
+        raise ValidationError("Некорректный список групп")
+
+
 MAX_GYM_LEN = 80
 WEEKDAYS = ("пн", "вт", "ср", "чт", "пт", "сб", "вс")
 

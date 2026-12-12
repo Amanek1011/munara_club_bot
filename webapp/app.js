@@ -110,8 +110,25 @@ function groups() {
   return state.list ? state.list.groups : [];
 }
 
+// ---------- роли ----------
+const ROLE_NAMES = { owner: "Владелец", admin: "Администратор", trainer: "Тренер" };
+const ROLE_HINTS = {
+  owner: "Всё, включая доход, настройки зала, сотрудников и журнал.",
+  admin: "Спортсмены, оплаты, заморозки и группы. Не видит доход и настройки.",
+  trainer: "Только спортсмены своих групп: отмечает оплаты и заморозки, добавляет новых в свои группы.",
+};
+const role = () => state.me.gym.role;
+const isOwner = () => role() === "owner";
+const canManage = () => role() === "owner" || role() === "admin";
+
+function groupNames(ids) {
+  const names = ids.map((id) => groups().find((g) => g.id === id)?.name).filter(Boolean);
+  return names.length ? names.join(", ") : "группы не выбраны";
+}
+
 function groupOptions(selected) {
-  return `<option value="">Без группы</option>` + groups().map((g) =>
+  // Тренер записывает спортсменов только в свои группы
+  return (role() === "trainer" ? "" : `<option value="">Без группы</option>`) + groups().map((g) =>
     `<option value="${g.id}" ${g.id === selected ? "selected" : ""}>${esc(g.name)}</option>`).join("");
 }
 
@@ -258,6 +275,11 @@ function bindBack() {
 const VIEWS = {
   onboarding: () => renderOnboarding(),
   settings: () => renderSettings(),
+  staff: () => renderStaff(),
+  staffForm: () => renderStaffForm(),
+  inviteForm: () => renderInviteForm(),
+  inviteLink: () => renderInviteLink(),
+  audit: () => renderAudit(),
   list: () => renderList(),
   detail: (p) => renderDetail(p.id),
   athleteForm: (p) => renderAthleteForm(p.id),
@@ -328,7 +350,7 @@ async function renderList() {
       ${tabs.map(([key, label, n]) => `
         <button class="group-tab ${String(state.group) === String(key) ? "active" : ""}" data-group="${key}">
           ${esc(label)} <span>${n}</span></button>`).join("")}
-      <button class="group-tab edit" data-action="groups">${hasGroups ? "Изменить группы" : "+ Добавить группу"}</button>
+      ${canManage() ? `<button class="group-tab edit" data-action="groups">${hasGroups ? "Изменить группы" : "+ Добавить группу"}</button>` : ""}
     </div>
     <div class="toolbar">
       <div class="search-row">
@@ -352,7 +374,8 @@ async function renderList() {
       haptic("selection");
     };
   });
-  app.querySelector("[data-action=groups]").onclick = () => go("groups");
+  const editGroups = app.querySelector("[data-action=groups]");
+  if (editGroups) editGroups.onclick = () => go("groups");
   const sortPick = app.querySelector("[data-pick=sort]");
   if (sortPick.value !== state.sort) state.sort = sortPick.value;  // «По группам» скрыта внутри группы
   sortPick.onchange = () => {
@@ -511,9 +534,9 @@ async function renderDetail(id) {
       </div>`).join("")}</div>`
       : `<div class="list"><div class="line hint-line">Оплат пока нет</div></div>`}
 
-    <div class="list danger-zone">
+    ${canManage() ? `<div class="list danger-zone">
       <button class="action danger" data-action="delete">Удалить спортсмена</button>
-    </div>
+    </div>` : ""}
   `;
 
   bindBack();
@@ -809,14 +832,22 @@ const WEEKDAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
 
 async function renderSettings() {
   const gym = state.me.gym;
-  const owner = gym.role === "owner";
+  const owner = isOwner();
   const chosen = new Set(gym.reminder_days);
+  const links = [
+    canManage() ? ["groups", "Группы", groups().length] : null,
+    owner ? ["staff", "Сотрудники", ""] : null,
+    owner ? ["audit", "Журнал действий", ""] : null,
+  ].filter(Boolean);
 
   app.innerHTML = `
     ${backLink()}
     <h1>Настройки</h1>
-    <div class="list"><button class="action" data-action="groups">Группы
-      <span class="action-hint">${groups().length}</span></button></div>
+    <div class="meta">Вы: ${ROLE_NAMES[role()].toLowerCase()}${role() === "trainer"
+      ? ` · ваши группы: ${esc(groupNames(gym.group_ids))}` : ""}</div>
+    ${links.length ? `<div class="list">${links.map(([key, label, hint]) => `
+      <button class="action" data-action="${key}">${label}<span class="action-hint">${hint}</span></button>`).join("")}
+    </div>` : ""}
     ${owner ? `
     <div class="section-title">Зал</div>
     <form novalidate>
@@ -836,13 +867,16 @@ async function renderSettings() {
           </div>
         </div>
       </div>
-      <div class="hint">В эти дни бот пришлёт список должников всем сотрудникам зала. Не выбрано ни одного дня — напоминаний не будет.</div>
+      <div class="hint">В эти дни бот пришлёт список должников всем сотрудникам зала (тренерам — только по их группам). Не выбрано ни одного дня — напоминаний не будет.</div>
       ${formTail}
-    </form>` : `<div class="hint" style="margin-top:12px">Настройки зала меняет владелец.</div>`}
+    </form>` : `<div class="hint" style="margin-top:12px">${ROLE_HINTS[role()]} Настройки зала меняет владелец.</div>`}
   `;
 
   bindBack();
-  app.querySelector("[data-action=groups]").onclick = () => go("groups");
+  const on = (key, view) => { const el = app.querySelector(`[data-action=${key}]`); if (el) el.onclick = () => go(view); };
+  on("groups", "groups");
+  on("staff", "staff");
+  on("audit", "audit");
   if (!owner) return;
   app.querySelectorAll("[data-day]").forEach((el) => {
     el.onclick = () => {
@@ -865,6 +899,187 @@ async function renderSettings() {
     back();
     toast("Настройки сохранены");
   });
+}
+
+// ---------- экран: сотрудники ----------
+function roleLine(roleKey, groupIds) {
+  return ROLE_NAMES[roleKey] + (roleKey === "trainer" ? ` · ${esc(groupNames(groupIds))}` : "");
+}
+
+async function renderStaff() {
+  const data = await api("GET", "/api/staff");
+  app.innerHTML = `
+    ${backLink()}
+    <h1>Сотрудники</h1>
+    <div class="meta">Нажмите на сотрудника, чтобы изменить роль или удалить из зала.</div>
+    <div class="list">${data.staff.map((m) => `
+      <button class="row" data-user="${m.user_id}">
+        <span class="row-main">
+          <span class="row-name">${esc(m.name)}${m.me ? " (вы)" : ""}</span>
+          <span class="row-sub">${roleLine(m.role, m.group_ids)}</span>
+        </span>
+      </button>`).join("")}
+    </div>
+    ${data.invites.length ? `
+    <div class="section-title">Неиспользованные приглашения</div>
+    <div class="list">${data.invites.map((i) => `
+      <div class="line">
+        <span class="grow">${roleLine(i.role, i.group_ids)}
+          <div class="sub">действует до ${fmtDate(i.expires_at.slice(0, 10))}</div></span>
+        <button class="remove" data-share="${esc(i.link)}">Отправить</button>
+        <button class="remove" data-revoke="${esc(i.token)}">Отозвать</button>
+      </div>`).join("")}</div>` : ""}
+    <div class="hint" style="margin-top:12px">Пригласите администратора или тренера: бот создаст ссылку, отправьте её сотруднику в Telegram.</div>
+  `;
+  bindBack();
+  app.querySelectorAll("[data-user]").forEach((el) => {
+    const m = data.staff.find((x) => x.user_id === Number(el.dataset.user));
+    el.onclick = () => go("staffForm", { member: m });
+  });
+  app.querySelectorAll("[data-share]").forEach((el) => { el.onclick = () => shareInvite(el.dataset.share); });
+  app.querySelectorAll("[data-revoke]").forEach((el) => {
+    el.onclick = async () => {
+      if (!await confirmDialog("Отозвать приглашение? Ссылка перестанет работать.")) return;
+      try { await api("DELETE", `/api/invites/${el.dataset.revoke}`); haptic("success"); await render(); }
+      catch (e) { showError(e); }
+    };
+  });
+  setMain("Пригласить сотрудника", () => go("inviteForm"));
+}
+
+// Выбор роли и групп тренера — общий для приглашения и карточки сотрудника
+function roleFields(roles, current, groupIds) {
+  const selected = new Set(groupIds);
+  return `
+    <div class="section-title">Роль</div>
+    <div class="list">${roles.map((r) => `
+      <button type="button" class="choice ${r === current ? "active" : ""}" data-role="${r}">
+        <span class="grow">${ROLE_NAMES[r]}<div class="sub">${ROLE_HINTS[r]}</div></span>
+      </button>`).join("")}
+    </div>
+    <div id="trainer-groups" ${current === "trainer" ? "" : "hidden"}>
+      <div class="section-title">Группы тренера</div>
+      ${groups().length ? `<div class="list">${groups().map((g) => `
+        <button type="button" class="choice multi ${selected.has(g.id) ? "active" : ""}" data-gid="${g.id}">
+          <span class="grow">${esc(g.name)}</span>
+        </button>`).join("")}</div>`
+        : `<div class="hint">Сначала создайте группы в «Настройки → Группы».</div>`}
+    </div>`;
+}
+
+function bindRoleFields(initialRole, initialGroups) {
+  const st = { role: initialRole, groups: new Set(initialGroups) };
+  app.querySelectorAll("[data-role]").forEach((el) => {
+    el.onclick = () => {
+      st.role = el.dataset.role;
+      app.querySelectorAll("[data-role]").forEach((b) => b.classList.toggle("active", b === el));
+      document.getElementById("trainer-groups").hidden = st.role !== "trainer";
+    };
+  });
+  app.querySelectorAll("[data-gid]").forEach((el) => {
+    el.onclick = () => {
+      const id = Number(el.dataset.gid);
+      if (st.groups.has(id)) st.groups.delete(id); else st.groups.add(id);
+      el.classList.toggle("active", st.groups.has(id));
+    };
+  });
+  return st;
+}
+
+function shareInvite(link) {
+  const text = `Приглашение в зал «${state.me.gym.name}» — откройте ссылку и нажмите «Старт»`;
+  const url = `https://t.me/share/url?url=${encodeURIComponent(link)}&text=${encodeURIComponent(text)}`;
+  if (inTelegramClient && tg.openTelegramLink) tg.openTelegramLink(url); else window.open(url, "_blank");
+}
+
+async function renderInviteForm() {
+  app.innerHTML = `
+    ${backLink()}
+    <h1>Приглашение</h1>
+    <div class="meta">Кого пригласить в зал?</div>
+    <form novalidate>
+      ${roleFields(["admin", "trainer"], "admin", [])}
+      ${formTail}
+    </form>
+  `;
+  bindBack();
+  const st = bindRoleFields("admin", []);
+  bindForm(app.querySelector("form"), "Создать ссылку", async () => {
+    const res = await api("POST", "/api/invites", { role: st.role, group_ids: [...st.groups] });
+    haptic("success");
+    replaceWith("inviteLink", { link: res.link, role: st.role });
+  });
+}
+
+async function renderInviteLink() {
+  const { link, role: r } = currentParams();
+  app.innerHTML = `
+    ${backLink()}
+    <h1>Ссылка готова</h1>
+    <div class="meta">${ROLE_NAMES[r]} · одноразовая, действует 7 дней</div>
+    <div class="list"><div class="line link-box">${esc(link)}</div></div>
+    <div class="list" style="margin-top:12px">
+      <button class="action" data-action="copy">Скопировать ссылку</button>
+    </div>
+    <div class="hint" style="margin-top:12px">Сотрудник открывает ссылку, нажимает «Старт» в боте — и сразу попадает в ваш зал. Вам придёт уведомление.</div>
+  `;
+  bindBack();
+  app.querySelector("[data-action=copy]").onclick = async () => {
+    try { await navigator.clipboard.writeText(link); toast("Ссылка скопирована"); }
+    catch (_) { toast("Не удалось скопировать — выделите ссылку вручную"); }
+  };
+  setMain("Отправить в Telegram", () => shareInvite(link));
+}
+
+async function renderStaffForm() {
+  const { member: m } = currentParams();
+  app.innerHTML = `
+    ${backLink()}
+    <h1>${esc(m.name)}</h1>
+    <div class="meta">${m.me ? "Это вы" : "Сотрудник"}</div>
+    <form novalidate>
+      ${roleFields(["owner", "admin", "trainer"], m.role, m.group_ids)}
+      ${formTail}
+    </form>
+    <div class="list danger-zone">
+      <button class="action danger" data-action="remove">${m.me ? "Выйти из зала" : "Удалить из зала"}</button>
+    </div>
+  `;
+  bindBack();
+  const st = bindRoleFields(m.role, m.group_ids);
+  bindForm(app.querySelector("form"), "Сохранить", async () => {
+    await api("PUT", `/api/staff/${m.user_id}`, { role: st.role, group_ids: [...st.groups] });
+    haptic("success");
+    if (m.me) { state.me = await api("GET", "/api/me"); state.list = null; }
+    back();
+    toast("Сохранено");
+  });
+  app.querySelector("[data-action=remove]").onclick = async () => {
+    const text = m.me ? "Выйти из зала? Вы потеряете доступ к его данным." : `Удалить «${m.name}» из зала? Он потеряет доступ.`;
+    if (!await confirmDialog(text)) return;
+    try {
+      await api("DELETE", `/api/staff/${m.user_id}`);
+      haptic("success");
+      if (m.me) { location.reload(); return; }
+      back();
+      toast("Сотрудник удалён");
+    } catch (e) { showError(e); }
+  };
+}
+
+// ---------- экран: журнал ----------
+async function renderAudit() {
+  const rows = await api("GET", "/api/audit");
+  app.innerHTML = `
+    ${backLink()}
+    <h1>Журнал действий</h1>
+    <div class="meta">Последние 200 действий сотрудников</div>
+    ${rows.length ? `<div class="list">${rows.map((r) => `
+      <div class="line audit">
+        <span class="grow">${esc(r.action)}<div class="sub">${esc(r.at)} · ${esc(r.actor)}</div></span>
+      </div>`).join("")}</div>` : `<div class="empty">Пока пусто</div>`}
+  `;
+  bindBack();
 }
 
 // ---------- экран: группы ----------
