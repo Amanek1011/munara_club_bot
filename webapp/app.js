@@ -6,10 +6,11 @@ const app = document.getElementById("app");
 
 const STATUS = {
   overdue: { label: "Должники", order: 0 },
-  soon:    { label: "Скоро", order: 1 },
-  none:    { label: "Без оплаты", order: 2 },
-  frozen:  { label: "Заморожены", order: 3 },
-  ok:      { label: "Оплачены", order: 4 },
+  used:    { label: "Нет занятий", order: 1 },
+  soon:    { label: "Скоро", order: 2 },
+  none:    { label: "Без оплаты", order: 3 },
+  frozen:  { label: "Заморожены", order: 4 },
+  ok:      { label: "Оплачены", order: 5 },
 };
 const SORTS = [
   ["name", "По алфавиту"],
@@ -88,11 +89,17 @@ function age(birthIso, todayIso) {
   return ty - by - (tm < bm || (tm === bm && td < bd) ? 1 : 0);
 }
 
+const visits = (n) => `${n} ${plural(n, "занятие", "занятия", "занятий")}`;
+
 function statusText(a) {
+  const left = a.visits_left != null ? ` · осталось ${visits(a.visits_left)}` : "";
   switch (a.status) {
     case "overdue": return `Просрочено на ${days(-a.days_left)}`;
-    case "soon": return a.days_left === 0 ? "Сегодня последний день" : `Осталось ${days(a.days_left)}`;
-    case "ok": return `Оплачено до ${fmtDate(a.paid_until)}`;
+    case "used": return "Занятия закончились";
+    case "soon":
+      if (a.days_left > 5) return `Оплачено до ${fmtDate(a.paid_until)}${left}`;  // мало занятий
+      return (a.days_left === 0 ? "Сегодня последний день" : `Осталось ${days(a.days_left)}`) + left;
+    case "ok": return `Оплачено до ${fmtDate(a.paid_until)}${left}`;
     case "frozen": return a.freeze.end ? `Заморожен до ${fmtDate(a.freeze.end)}` : `Заморожен с ${fmtDate(a.freeze.start)}`;
     default: return "Нет оплат";
   }
@@ -108,6 +115,28 @@ function todayIso() {
 
 function groups() {
   return state.list ? state.list.groups : [];
+}
+
+function tariffs(kind) {
+  const all = state.list ? state.list.tariffs : [];
+  return kind ? all.filter((t) => t.kind === kind) : all;
+}
+
+function tariffLabel(t) {
+  const parts = t.kind === "single" ? [] : [t.visits ? visits(t.visits) : "без ограничений"];
+  if (t.price != null) parts.push(fmtMoney(t.price));
+  return parts.length ? `${t.name} · ${parts.join(", ")}` : t.name;
+}
+
+function tariffOptions(kind, selected, emptyLabel = "Без тарифа") {
+  return `<option value="">${emptyLabel}</option>` + tariffs(kind).map((t) =>
+    `<option value="${t.id}" ${t.id === selected ? "selected" : ""}>${esc(tariffLabel(t))}</option>`).join("");
+}
+
+// Отправить ссылку через «Поделиться» Telegram
+function shareLink(link, text) {
+  const url = `https://t.me/share/url?url=${encodeURIComponent(link)}&text=${encodeURIComponent(text)}`;
+  if (inTelegramClient && tg.openTelegramLink) tg.openTelegramLink(url); else window.open(url, "_blank");
 }
 
 // ---------- роли ----------
@@ -275,6 +304,11 @@ function bindBack() {
 const VIEWS = {
   onboarding: () => renderOnboarding(),
   settings: () => renderSettings(),
+  attendance: () => renderAttendance(),
+  singleForm: (p) => renderSingleForm(p.id),
+  clients: (p) => renderClients(p.id),
+  tariffs: () => renderTariffs(),
+  tariffForm: () => renderTariffForm(),
   staff: () => renderStaff(),
   staffForm: () => renderStaffForm(),
   inviteForm: () => renderInviteForm(),
@@ -342,7 +376,10 @@ async function renderList() {
     <header class="page-head">
       <div class="head-row">
         <h1>${esc(state.me.gym.name)}</h1>
-        <button class="link" data-action="settings">Настройки</button>
+        <span class="head-links">
+          <button class="link" data-action="attendance">Посещения</button>
+          <button class="link" data-action="settings">Настройки</button>
+        </span>
       </div>
       <div class="meta" id="subtitle"></div>
     </header>
@@ -384,6 +421,7 @@ async function renderList() {
     drawRows();
   };
   app.querySelector("[data-action=settings]").onclick = () => go("settings");
+  app.querySelector("[data-action=attendance]").onclick = () => go("attendance", { day: todayIso() });
   const search = app.querySelector(".search");
   // Перерисовываем только список, чтобы поле поиска не теряло фокус
   search.oninput = () => { state.search = search.value; drawRows(); };
@@ -404,7 +442,7 @@ function drawSummary() {
     people(list.length) + (income ? ` · в ${month} получено ${fmtMoney(income)}` : "");
 
   const count = (key) => key === "all" ? list.length : list.filter((a) => a.status === key).length;
-  const keys = ["all", "overdue", "soon", "ok", "frozen", "none"]
+  const keys = ["all", "overdue", "used", "soon", "ok", "frozen", "none"]
     .filter((key) => key === "all" || key === state.filter || count(key) > 0);
   const el = document.getElementById("filters");
   el.innerHTML = keys.map((key) => `
@@ -426,7 +464,7 @@ function rowHtml(a, num, showGroup) {
       <button class="row" data-id="${a.id}">
         <span class="num">${num}</span>
         <span class="row-main">
-          <span class="row-name">${esc(a.full_name)}</span>
+          <span class="row-name">${esc(a.full_name)}${state.list.present.includes(a.id) ? ` <span class="here" title="Был сегодня">✓</span>` : ""}</span>
           <span class="row-sub st-${a.status}">${statusText(a)}</span>
           ${showGroup ? `<span class="row-group">${a.group_name ? esc(a.group_name) : "Без группы"}</span>` : ""}
         </span>
@@ -487,17 +525,26 @@ async function renderDetail(id) {
 
   const info = [
     ["Статус", `<span class="st-${a.status}">${statusText(a)}</span>`],
-    a.paid_until && a.status !== "ok" ? ["Оплачено до", fmtDate(a.paid_until) + (frozen && !a.freeze.end
+    // Дата уже есть в статусе, если он «Оплачено до …»
+    a.paid_until && a.status !== "ok" && !(a.status === "soon" && a.days_left > 5) ? ["Оплачено до", fmtDate(a.paid_until) + (frozen && !a.freeze.end
       ? `<div class="sub">сдвигается, пока заморожен</div>` : "")] : null,
     a.freeze ? [frozen ? "Заморозка" : "Заморозка с", frozen
       ? `${freezeRange(a.freeze)}<div class="sub">${days(a.freeze.days)} ${a.freeze.end ? "" : "на сегодня"}</div>`
       : freezeRange(a.freeze)] : null,
+    a.visit_limit != null && a.last_payment ? ["Занятия", `${a.visits_used} из ${a.visit_limit}`] : null,
+    a.membership?.tariff ? ["Тариф", esc(a.membership.tariff)] : null,
     a.last_amount != null ? ["Сумма", fmtMoney(a.last_amount)] : null,
+    ["Напоминания", a.subscribers.length
+      ? `${a.subscribers.length === 1 ? "1 человек" : a.subscribers.length + " чел."} в Telegram` : "не подключены"],
   ].filter(Boolean);
+  const visitedToday = a.visits[0] === todayIso();
 
   const actions = [
-    ["pay-other", "Оплата за другой период"],
+    ["visit", visitedToday ? "Был сегодня ✓ — снять отметку" : "Отметить посещение сегодня"],
+    ["single", "Разовое занятие"],
+    ["pay-other", tariffs("month").length ? "Другой тариф или период" : "Оплата за другой период"],
     (a.status === "ok" || a.status === "soon") ? (upcoming ? ["cancel-freeze", "Отменить заморозку"] : ["freeze", "Заморозить абонемент"]) : null,
+    ["clients", "Напоминания спортсмену / родителям"],
     ["edit", "Изменить данные"],
   ].filter(Boolean);
 
@@ -522,16 +569,23 @@ async function renderDetail(id) {
         <button class="remove" data-freeze="${f.id}" aria-label="Удалить заморозку">Удалить</button>
       </div>`).join("")}</div>` : ""}
 
+    ${a.visits.length ? `
+    <div class="section-title">Посещения <span class="count">${a.visits.length}${a.visits.length >= 30 ? "+" : ""}</span></div>
+    <div class="visit-days">${a.visits.map((d) => `<span>${fmtDate(d).slice(0, 5)}</span>`).join("")}</div>` : ""}
+
     <div class="section-title">История оплат</div>
-    ${a.payments.length ? `<div class="list">${a.payments.map((p) => `
+    ${a.payments.length ? `<div class="list">${a.payments.map((p) => {
+      const sub = [p.kind === "month" && p.paid_on !== p.period_start ? `внесено ${fmtDate(p.paid_on)}` : null,
+        p.tariff ? esc(p.tariff) : (p.kind === "month" && p.visits ? visits(p.visits) : null)].filter(Boolean);
+      return `
       <div class="line">
         <span class="grow">
-          ${fmtDate(p.period_start)} — ${fmtDate(p.period_end)}
-          ${p.paid_on !== p.period_start ? `<div class="sub">внесено ${fmtDate(p.paid_on)}</div>` : ""}
+          ${p.kind === "single" ? `Разовое занятие ${fmtDate(p.paid_on)}` : `${fmtDate(p.period_start)} — ${fmtDate(p.period_end)}`}
+          ${sub.length ? `<div class="sub">${sub.join(" · ")}</div>` : ""}
         </span>
         ${p.amount != null ? `<span class="amount">${fmtMoney(p.amount)}</span>` : ""}
-        <button class="remove" data-payment="${p.id}" data-period="${p.period_start}" aria-label="Удалить оплату">✕</button>
-      </div>`).join("")}</div>`
+        <button class="remove" data-payment="${p.id}" data-period="${p.kind === "single" ? p.paid_on : p.period_start}" aria-label="Удалить оплату">✕</button>
+      </div>`; }).join("")}</div>`
       : `<div class="list"><div class="line hint-line">Оплат пока нет</div></div>`}
 
     ${canManage() ? `<div class="list danger-zone">
@@ -569,7 +623,17 @@ async function renderDetail(id) {
   const on = (key, fn) => { const el = app.querySelector(`[data-action=${key}]`); if (el) el.onclick = fn; };
   on("pay-other", () => go("payForm", {
     id, name: a.full_name, nextStart: a.next_period_start, lastAmount: a.last_amount,
+    tariffId: a.membership?.tariff_id ?? null,
   }));
+  on("single", () => go("singleForm", { id, name: a.full_name }));
+  on("clients", () => go("clients", { id }));
+  on("visit", async () => {
+    try {
+      await api("PUT", "/api/attendance", { athlete_id: id, present: !visitedToday });
+      haptic("selection");
+      await refresh();
+    } catch (e) { showError(e); }
+  });
   on("freeze", () => go("freezeForm", { id }));
   on("cancel-freeze", async () => {
     if (!await confirmDialog(`Отменить заморозку ${freezeRange(upcoming)}?`)) return;
@@ -657,6 +721,8 @@ async function renderAthleteForm(id) {
       <div class="form">
         <label class="field"><span>Первая оплата</span>
           <input name="paid_on" type="date" min="2000-01-01" max="${today}" value="${today}"></label>
+        ${tariffs("month").length ? `<label class="field"><span>Тариф</span>
+          <select name="tariff_id">${tariffOptions("month", tariffs("month")[0].id)}</select></label>` : ""}
         <label class="field"><span>Сумма</span>
           <input name="amount" type="text" inputmode="decimal" placeholder="Не указана"></label>
       </div>
@@ -668,6 +734,7 @@ async function renderAthleteForm(id) {
   bindBack();
   const form = app.querySelector("form");
   if (!editing) form.full_name.focus();
+  if (form.tariff_id) bindTariffAmount(form, "month");
   bindForm(form, editing ? "Сохранить" : "Добавить", async () => {
     const body = {
       full_name: form.full_name.value,
@@ -677,6 +744,7 @@ async function renderAthleteForm(id) {
     if (!editing) {
       body.paid_on = form.paid_on.value || null;
       body.amount = form.amount.value || null;
+      body.tariff_id = form.tariff_id?.value ? Number(form.tariff_id.value) : null;
     }
     if (editing) {
       await api("PUT", `/api/athletes/${id}`, body);
@@ -693,7 +761,7 @@ async function renderAthleteForm(id) {
 
 // ---------- экран: оплата с выбором периода ----------
 async function renderPayForm(id) {
-  const { name, nextStart, lastAmount } = currentParams();
+  const { name, nextStart, lastAmount, tariffId } = currentParams();
   const maxStart = addMonths(todayIso(), 12);
 
   app.innerHTML = `
@@ -704,6 +772,8 @@ async function renderPayForm(id) {
       <div class="form">
         <label class="field"><span>Месяц начинается с</span>
           <input name="period_start" type="date" min="2000-01-01" max="${maxStart}" value="${nextStart}" required></label>
+        ${tariffs("month").length ? `<label class="field"><span>Тариф</span>
+          <select name="tariff_id">${tariffOptions("month", tariffId)}</select></label>` : ""}
         <label class="field"><span>Сумма</span>
           <input name="amount" type="text" inputmode="decimal" placeholder="Не указана" value="${lastAmount ?? ""}"></label>
       </div>
@@ -722,17 +792,246 @@ async function renderPayForm(id) {
   };
   form.period_start.oninput = updateUntil;
   updateUntil();
+  if (form.tariff_id) bindTariffAmount(form, "month");
 
   bindForm(form, "Сохранить оплату", async () => {
     await api("POST", `/api/athletes/${id}/payments`, {
       period_start: form.period_start.value,
       amount: form.amount.value || null,
+      tariff_id: form.tariff_id?.value ? Number(form.tariff_id.value) : null,
     });
     state.list = null;
     haptic("success");
     back();
     toast("Оплата сохранена");
   });
+}
+
+// Выбор тарифа подставляет его цену в поле «Сумма»
+function bindTariffAmount(form, kind) {
+  form.tariff_id.onchange = () => {
+    const t = tariffs(kind).find((x) => x.id === Number(form.tariff_id.value));
+    if (t && t.price != null) form.amount.value = t.price;
+  };
+  if (!form.amount.value) form.tariff_id.onchange();
+}
+
+// ---------- экран: разовое занятие ----------
+async function renderSingleForm(id) {
+  const { name } = currentParams();
+  const singles = tariffs("single");
+  app.innerHTML = `
+    ${backLink()}
+    <h1>Разовое занятие</h1>
+    <div class="meta">${esc(name)} · сегодня</div>
+    <form novalidate>
+      <div class="form">
+        ${singles.length ? `<label class="field"><span>Тариф</span>
+          <select name="tariff_id">${tariffOptions("single", singles[0].id)}</select></label>` : ""}
+        <label class="field"><span>Сумма</span>
+          <input name="amount" type="text" inputmode="decimal" placeholder="Не указана"></label>
+      </div>
+      <div class="hint">Оплата за одно занятие: абонемент не продлевается, посещение отмечается сегодня.</div>
+      ${formTail}
+    </form>
+  `;
+  bindBack();
+  const form = app.querySelector("form");
+  if (form.tariff_id) bindTariffAmount(form, "single");
+  bindForm(form, "Оплатил занятие", async () => {
+    await api("POST", `/api/athletes/${id}/single`, {
+      amount: form.amount.value || null,
+      tariff_id: form.tariff_id?.value ? Number(form.tariff_id.value) : null,
+    });
+    state.list = null;
+    haptic("success");
+    back();
+    toast("Разовое занятие отмечено");
+  });
+}
+
+// ---------- экран: посещения ----------
+async function renderAttendance() {
+  const params = currentParams();
+  const today = todayIso();
+  const day = params.day || today;
+  const present = new Set(day === today
+    ? state.list.present
+    : (await api("GET", `/api/attendance?day=${day}`)).present);
+  const list = athletesInGroup().slice().sort(byName);
+  const groupLabel = state.group === "all" ? "все группы"
+    : state.group === "none" ? "без группы" : groups().find((g) => g.id === state.group)?.name || "";
+  const counter = () => list.filter((a) => present.has(a.id)).length;
+
+  app.innerHTML = `
+    ${backLink()}
+    <h1>Посещения</h1>
+    <div class="meta">${esc(groupLabel)} · отмечено <b id="present-count">${counter()}</b> из ${list.length}</div>
+    <div class="form">
+      <label class="field"><span>Дата</span>
+        <input name="day" type="date" min="${addDays(today, -60)}" max="${today}" value="${day}"></label>
+    </div>
+    ${list.length ? `<div class="list">${list.map((a) => `
+      <button type="button" class="choice multi ${present.has(a.id) ? "active" : ""}" data-id="${a.id}">
+        <span class="grow">${esc(a.full_name)}
+          <div class="sub st-${a.status}">${statusText(a)}</div></span>
+      </button>`).join("")}</div>` : `<div class="empty">В этой группе никого нет</div>`}
+    <div class="hint" style="margin-top:12px">Нажмите на спортсмена, чтобы отметить или снять отметку — сохраняется сразу. Группа берётся из вкладки на главном экране.</div>
+  `;
+  bindBack();
+  app.querySelector("[name=day]").onchange = (ev) => {
+    if (ev.target.value) { params.day = ev.target.value; render(); }
+  };
+  app.querySelectorAll("[data-id]").forEach((el) => {
+    el.onclick = async () => {
+      const id = Number(el.dataset.id);
+      const on = !present.has(id);
+      // Сразу меняем вид, при ошибке возвращаем
+      const apply = (value) => {
+        if (value) present.add(id); else present.delete(id);
+        el.classList.toggle("active", value);
+        document.getElementById("present-count").textContent = counter();
+      };
+      apply(on);
+      haptic("selection");
+      try {
+        await api("PUT", "/api/attendance", { athlete_id: id, present: on, day });
+        state.list = null;  // счётчики занятий в списке поменялись
+        await loadList();
+      } catch (e) {
+        apply(!on);
+        showError(e);
+      }
+    };
+  });
+}
+
+// ---------- экран: напоминания спортсмену и родителям ----------
+async function renderClients(id) {
+  const a = await api("GET", `/api/athletes/${id}`);
+  const params = currentParams();
+  app.innerHTML = `
+    ${backLink()}
+    <h1>Напоминания</h1>
+    <div class="meta">${esc(a.full_name)}</div>
+    <div class="hint">Отправьте ссылку спортсмену или родителям. Они откроют её в Telegram и нажмут «Старт» — бот сам напомнит им за 3 дня до конца абонемента, в день окончания и когда закончатся занятия.</div>
+    ${params.link ? `
+    <div class="section-title">Ссылка · действует 30 дней</div>
+    <div class="list"><div class="line link-box">${esc(params.link)}</div></div>
+    <div class="list" style="margin-top:12px"><button class="action" data-action="copy">Скопировать ссылку</button></div>` : ""}
+    <div class="section-title">Подписаны</div>
+    ${a.subscribers.length ? `<div class="list">${a.subscribers.map((c) => `
+      <div class="line">
+        <span class="grow">${esc(c.name)}</span>
+        <button class="remove" data-user="${c.user_id}">Отключить</button>
+      </div>`).join("")}</div>` : `<div class="list"><div class="line hint-line">Пока никто</div></div>`}
+  `;
+  bindBack();
+  const text = `Напоминания об оплате абонемента: ${a.full_name}, «${state.me.gym.name}». Откройте ссылку и нажмите «Старт»`;
+  if (params.link) {
+    app.querySelector("[data-action=copy]").onclick = async () => {
+      try { await navigator.clipboard.writeText(params.link); toast("Ссылка скопирована"); }
+      catch (_) { toast("Не удалось скопировать — выделите ссылку вручную"); }
+    };
+    setMain("Отправить в Telegram", () => shareLink(params.link, text));
+  } else {
+    setMain("Создать ссылку", () => runMain(async () => {
+      try {
+        const res = await api("POST", `/api/athletes/${id}/client-link`);
+        params.link = res.link;
+        haptic("success");
+        await render();
+      } catch (e) { showError(e); }
+    }));
+  }
+  app.querySelectorAll("[data-user]").forEach((el) => {
+    el.onclick = async () => {
+      if (!await confirmDialog("Отключить напоминания этому человеку?")) return;
+      try {
+        await api("DELETE", `/api/athletes/${id}/clients/${el.dataset.user}`);
+        haptic("success");
+        await render();
+      } catch (e) { showError(e); }
+    };
+  });
+}
+
+// ---------- экран: тарифы ----------
+async function renderTariffs() {
+  const list = await api("GET", "/api/tariffs");
+  if (state.list) state.list.tariffs = list;
+  app.innerHTML = `
+    ${backLink()}
+    <h1>Тарифы</h1>
+    <div class="meta">Подставляются при оплате вместе с ценой</div>
+    ${list.length ? `<div class="list">${list.map((t) => `
+      <button class="row" data-id="${t.id}">
+        <span class="row-main">
+          <span class="row-name">${esc(t.name)}</span>
+          <span class="row-sub">${t.kind === "single" ? "Разовое занятие"
+            : t.visits ? `Месяц, ${visits(t.visits)}` : "Месяц без ограничений"}${t.price != null ? ` · ${fmtMoney(t.price)}` : ""}</span>
+        </span>
+      </button>`).join("")}</div>`
+      : `<div class="empty">Тарифов пока нет. Например: «8 занятий — 2500», «Безлимит — 3500», «Разовое — 500».</div>`}
+  `;
+  bindBack();
+  app.querySelectorAll("[data-id]").forEach((el) => {
+    el.onclick = () => go("tariffForm", { tariff: list.find((t) => t.id === Number(el.dataset.id)) });
+  });
+  setMain("Добавить тариф", () => go("tariffForm", {}));
+}
+
+async function renderTariffForm() {
+  const t = currentParams().tariff;
+  app.innerHTML = `
+    ${backLink()}
+    <h1>${t ? "Тариф" : "Новый тариф"}</h1>
+    <form novalidate>
+      <div class="form">
+        <label class="field"><span>Название</span>
+          <input name="name" maxlength="60" autocomplete="off" required value="${esc(t?.name)}" placeholder="Например, 8 занятий"></label>
+        <label class="field"><span>Вид</span>
+          <select name="kind">
+            <option value="month" ${t?.kind !== "single" ? "selected" : ""}>Абонемент на месяц</option>
+            <option value="single" ${t?.kind === "single" ? "selected" : ""}>Разовое занятие</option>
+          </select></label>
+        <label class="field" id="visits-field"><span>Занятий</span>
+          <input name="visits" type="number" min="1" max="100" inputmode="numeric" placeholder="Без ограничений" value="${t?.visits ?? ""}"></label>
+        <label class="field"><span>Цена</span>
+          <input name="price" type="text" inputmode="decimal" placeholder="Не указана" value="${t?.price ?? ""}"></label>
+      </div>
+      <div class="hint" id="kind-hint"></div>
+      ${formTail}
+    </form>
+    ${t ? `<div class="list danger-zone"><button class="action danger" data-action="delete">Удалить тариф</button></div>` : ""}
+  `;
+  bindBack();
+  const form = app.querySelector("form");
+  const update = () => {
+    const single = form.kind.value === "single";
+    document.getElementById("visits-field").hidden = single;
+    document.getElementById("kind-hint").textContent = single
+      ? "Оплата за одно занятие, абонемент не продлевает."
+      : "Абонемент на календарный месяц. Если указать число занятий, он закончится раньше — когда все занятия будут отмечены.";
+  };
+  form.kind.onchange = update;
+  update();
+  bindForm(form, "Сохранить", async () => {
+    const body = {
+      name: form.name.value, kind: form.kind.value,
+      visits: form.visits.value || null, price: form.price.value || null,
+    };
+    await api(t ? "PUT" : "POST", t ? `/api/tariffs/${t.id}` : "/api/tariffs", body);
+    state.list = null;
+    haptic("success");
+    back();
+  });
+  const del = app.querySelector("[data-action=delete]");
+  if (del) del.onclick = async () => {
+    if (!await confirmDialog(`Удалить тариф «${t.name}»? Старые оплаты сохранятся.`)) return;
+    try { await api("DELETE", `/api/tariffs/${t.id}`); state.list = null; haptic("success"); back(); }
+    catch (e) { showError(e); }
+  };
 }
 
 // ---------- экран: заморозка ----------
@@ -836,8 +1135,10 @@ async function renderSettings() {
   const chosen = new Set(gym.reminder_days);
   const links = [
     canManage() ? ["groups", "Группы", groups().length] : null,
+    canManage() ? ["tariffs", "Тарифы", tariffs().length || ""] : null,
     owner ? ["staff", "Сотрудники", ""] : null,
     owner ? ["audit", "Журнал действий", ""] : null,
+    owner ? ["export", "Выгрузить в Excel", "в чат с ботом"] : null,
   ].filter(Boolean);
 
   app.innerHTML = `
@@ -868,6 +1169,12 @@ async function renderSettings() {
         </div>
       </div>
       <div class="hint">В эти дни бот пришлёт список должников всем сотрудникам зала (тренерам — только по их группам). Не выбрано ни одного дня — напоминаний не будет.</div>
+      <div class="list" style="margin-top:12px">
+        <button type="button" class="choice multi ${gym.client_reminders ? "active" : ""}" data-action="client-reminders">
+          <span class="grow">Напоминать спортсменам и родителям
+            <div class="sub">Тем, кто подписался по ссылке из карточки спортсмена. Каждый день в это время.</div></span>
+        </button>
+      </div>
       ${formTail}
     </form>` : `<div class="hint" style="margin-top:12px">${ROLE_HINTS[role()]} Настройки зала меняет владелец.</div>`}
   `;
@@ -877,7 +1184,21 @@ async function renderSettings() {
   on("groups", "groups");
   on("staff", "staff");
   on("audit", "audit");
+  on("tariffs", "tariffs");
+  const exportBtn = app.querySelector("[data-action=export]");
+  if (exportBtn) exportBtn.onclick = async () => {
+    exportBtn.disabled = true;
+    try {
+      await api("POST", "/api/export");
+      haptic("success");
+      toast("Файл отправлен в чат с ботом");
+    } catch (e) { showError(e); }
+    exportBtn.disabled = false;
+  };
   if (!owner) return;
+  let clientReminders = gym.client_reminders;
+  const cr = app.querySelector("[data-action=client-reminders]");
+  cr.onclick = () => { clientReminders = !clientReminders; cr.classList.toggle("active", clientReminders); };
   app.querySelectorAll("[data-day]").forEach((el) => {
     el.onclick = () => {
       const d = Number(el.dataset.day);
@@ -892,6 +1213,7 @@ async function renderSettings() {
       currency: form.currency.value,
       reminder_time: form.reminder_time.value,
       reminder_days: [...chosen],
+      client_reminders: clientReminders,
     });
     state.me = await api("GET", "/api/me");
     state.list = null;
@@ -987,9 +1309,7 @@ function bindRoleFields(initialRole, initialGroups) {
 }
 
 function shareInvite(link) {
-  const text = `Приглашение в зал «${state.me.gym.name}» — откройте ссылку и нажмите «Старт»`;
-  const url = `https://t.me/share/url?url=${encodeURIComponent(link)}&text=${encodeURIComponent(text)}`;
-  if (inTelegramClient && tg.openTelegramLink) tg.openTelegramLink(url); else window.open(url, "_blank");
+  shareLink(link, `Приглашение в зал «${state.me.gym.name}» — откройте ссылку и нажмите «Старт»`);
 }
 
 async function renderInviteForm() {

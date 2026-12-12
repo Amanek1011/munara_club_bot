@@ -34,6 +34,8 @@ DB_KEY = web.AppKey("db", Database)
 GYM_CREATED_KEY = web.AppKey("on_gym_created", object)
 # Имя бота без @ — для ссылок-приглашений t.me/<бот>?start=inv_…
 BOT_USERNAME_KEY = web.AppKey("bot_username", str)
+# Отправка файла пользователю в чат с ботом: async (user_id, data: bytes, filename, caption)
+SEND_FILE_KEY = web.AppKey("send_file", object)
 
 MANAGERS = ("owner", "admin")
 
@@ -174,9 +176,10 @@ def _freeze_json(f: service.Freeze | None, on: date) -> dict | None:
 
 
 def _athlete_json(row, on: date) -> dict:
-    st = service.payment_status(row["last_payment"], on, row["freezes"])
+    st = service.athlete_status(row, on)
     # С какого дня начнётся новый месяц при нажатии «Оплатил»
-    next_start = st.paid_until or on
+    # (если занятия абонемента закончились раньше срока — с сегодняшнего)
+    next_start = on if st.code == "used" else (st.paid_until or on)
     return {
         "id": row["id"],
         "full_name": row["full_name"],
@@ -191,6 +194,10 @@ def _athlete_json(row, on: date) -> dict:
         "next_period_start": _iso(next_start),
         # «Оплатил» продлит оплату до этой даты
         "renew_until": _iso(service.add_months(next_start, service.PAID_MONTHS)),
+        "visit_limit": row["visit_limit"],
+        "visits_used": row["visits_used"] if row["last_payment"] else 0,
+        "visits_left": st.visits_left,
+        "clients": row["clients"],
     }
 
 
@@ -205,6 +212,7 @@ def _gym_json(member) -> dict | None:
         "currency": member["currency"],
         "reminder_time": member["reminder_time"].strftime("%H:%M"),
         "reminder_days": sorted(member["reminder_days"]),
+        "client_reminders": member["client_reminders"],
     }
 
 
@@ -214,6 +222,38 @@ def _group_json(row) -> dict:
 
 def _invite_link(request: web.Request, token: str) -> str:
     return f"https://t.me/{request.app[BOT_USERNAME_KEY]}?start=inv_{token}"
+
+
+def _tariff_json(t) -> dict:
+    return {"id": t["id"], "name": t["name"], "kind": t["kind"], "visits": t["visits"], "price": _amount(t["price"])}
+
+
+async def _tariff(request: web.Request, value, kind: str | None = None):
+    """Тариф зала по id из запроса (None — без тарифа)."""
+    if value in (None, ""):
+        return None
+    try:
+        tariff_id = int(value)
+    except (TypeError, ValueError):
+        raise ApiError(400, "Некорректный тариф")
+    t = await request.app[DB_KEY].get_tariff(_gym_id(request), tariff_id)
+    if t is None:
+        raise ApiError(400, "Тариф не найден — обновите приложение")
+    if kind is not None and t["kind"] != kind:
+        raise ApiError(400, "Этот тариф для другого вида оплаты")
+    return t
+
+
+def _parse_day(value, on: date) -> date:
+    """День посещения: сегодня или до 60 дней назад."""
+    if value in (None, ""):
+        return on
+    day = service.parse_date(value, "дату занятия")
+    if day > on:
+        raise service.ValidationError("Нельзя отметить занятие в будущем")
+    if (on - day).days > 60:
+        raise service.ValidationError("Отмечать можно занятия за последние 60 дней")
+    return day
 
 
 async def _json_body(request: web.Request) -> dict:
@@ -301,6 +341,7 @@ async def update_gym(request: web.Request) -> web.Response:
         service.clean_currency(body.get("currency")),
         service.clean_time(body.get("reminder_time")),
         service.clean_weekdays(body.get("reminder_days")),
+        bool(body.get("client_reminders", True)),
     )
     await _audit(request, "Изменены настройки зала")
     return web.json_response({"ok": True})
@@ -320,6 +361,8 @@ async def list_athletes(request: web.Request) -> web.Response:
         "currency": request["member"]["currency"],
         "month_income": _amount(income),
         "groups": groups,
+        "tariffs": [_tariff_json(t) for t in await db.list_tariffs(gym_id)],
+        "present": await db.attendance_on(gym_id, on),  # кто отмечен на занятии сегодня
         "athletes": athletes,
     })
 
@@ -340,9 +383,21 @@ async def get_athlete(request: web.Request) -> web.Response:
             "period_start": _iso(p["period_start"]),
             "period_end": _iso(service.add_months(p["period_start"], service.PAID_MONTHS)),
             "amount": _amount(p["amount"]),
+            "kind": p["kind"],
+            "visits": p["visits"],
+            "tariff": p["tariff_name"],
         }
         for p in await db.list_payments(gym_id, athlete_id)
     ]
+    last = await db.last_membership(gym_id, athlete_id)
+    # Что повторит кнопка «Оплатил»
+    data["membership"] = None if last is None else {
+        "tariff_id": last["tariff_id"], "tariff": last["tariff_name"],
+        "visits": last["visits"], "amount": _amount(last["amount"]),
+    }
+    data["visits"] = [_iso(d) for d in await db.recent_visits(gym_id, athlete_id)]
+    data["subscribers"] = [{"user_id": c["user_id"], "name": c["name"] or f"ID {c['user_id']}"}
+                           for c in await db.list_clients(gym_id, athlete_id)]
     return web.json_response(data)
 
 
@@ -354,9 +409,16 @@ async def create_athlete(request: web.Request) -> web.Response:
     birth = service.clean_birth_date(body.get("birth_date"))
     group_id = await _clean_group(request, body.get("group_id"))
     paid_on = service.clean_paid_on(body["paid_on"]) if body.get("paid_on") else None
-    amount = service.clean_amount(body.get("amount")) if paid_on else None
+    amount = visits = tariff = None
+    if paid_on:
+        tariff = await _tariff(request, body.get("tariff_id"), "month")
+        amount = service.clean_amount(body.get("amount"))
+        if amount is None and tariff is not None:
+            amount = tariff["price"]
+        visits = tariff["visits"] if tariff is not None else service.clean_visits(body.get("visits"))
 
-    athlete_id = await db.add_athlete(gym_id, name, birth, group_id, paid_on, amount)
+    athlete_id = await db.add_athlete(gym_id, name, birth, group_id, paid_on, amount, visits,
+                                      tariff["id"] if tariff else None)
     await _audit(request, f"Добавлен спортсмен {name}"
                  + (f", оплата с {service.fmt_date(paid_on)}{_money(amount, request)}" if paid_on else ""))
     return web.json_response({"id": athlete_id}, status=201)
@@ -396,11 +458,17 @@ async def renew_athlete(request: web.Request) -> web.Response:
     athlete_id = _int_param(request, "id")
     row = await _athlete(request, athlete_id)
     body = await _json_body(request) if request.can_read_body else {}
+    if body.get("tariff_id"):
+        # Другой тариф: его цена и число занятий
+        tariff = await _tariff(request, body["tariff_id"], "month")
+        tariff_id, visits, amount = tariff["id"], tariff["visits"], tariff["price"]
+    else:
+        # Тот же абонемент, что в прошлый раз: сумма, тариф и число занятий
+        last = await db.last_membership(gym_id, athlete_id)
+        tariff_id, visits, amount = (last["tariff_id"], last["visits"], last["amount"]) if last else (None, None, None)
     if "amount" in body:
         amount = service.clean_amount(body["amount"])
-    else:
-        amount = await db.last_amount(gym_id, athlete_id)  # та же сумма, что в прошлый раз
-    result = await db.renew(gym_id, athlete_id, service.today(), amount)
+    result = await db.renew(gym_id, athlete_id, service.today(), amount, visits, tariff_id)
     if result is None:
         raise ApiError(404, "Спортсмен не найден")
     payment_id, period_start = result
@@ -425,12 +493,36 @@ async def create_payment(request: web.Request) -> web.Response:
     else:
         paid_on = service.clean_paid_on(body.get("paid_on"))
         period_start = paid_on
+    tariff = await _tariff(request, body.get("tariff_id"), "month")
     amount = service.clean_amount(body.get("amount"))
-    payment_id = await db.add_payment(_gym_id(request), athlete_id, paid_on, period_start, amount)
+    if amount is None and tariff is not None:
+        amount = tariff["price"]
+    visits = tariff["visits"] if tariff is not None else service.clean_visits(body.get("visits"))
+    payment_id = await db.add_payment(_gym_id(request), athlete_id, paid_on, period_start, amount,
+                                      visits, tariff["id"] if tariff else None)
     if payment_id is None:
         raise ApiError(404, "Спортсмен не найден")
     await _audit(request, f"Оплата: {row['full_name']}, месяц с {service.fmt_date(period_start)}"
                           f"{_money(amount, request)}")
+    return web.json_response({"id": payment_id}, status=201)
+
+
+async def single_visit(request: web.Request) -> web.Response:
+    """Разовое занятие: оплата без продления абонемента + отметка посещения сегодня."""
+    db = request.app[DB_KEY]
+    athlete_id = _int_param(request, "id")
+    row = await _athlete(request, athlete_id)
+    body = await _json_body(request) if request.can_read_body else {}
+    tariff = await _tariff(request, body.get("tariff_id"), "single")
+    amount = service.clean_amount(body.get("amount"))
+    if amount is None and tariff is not None:
+        amount = tariff["price"]
+    on = service.today()
+    payment_id = await db.add_single_visit(_gym_id(request), athlete_id, on, amount,
+                                           tariff["id"] if tariff else None, request["user"].id)
+    if payment_id is None:
+        raise ApiError(404, "Спортсмен не найден")
+    await _audit(request, f"Разовое занятие: {row['full_name']}{_money(amount, request)}")
     return web.json_response({"id": payment_id}, status=201)
 
 
@@ -530,6 +622,97 @@ async def delete_group(request: web.Request) -> web.Response:
     return web.json_response({"ok": True})
 
 
+# ---------- обработчики: посещения ----------
+async def get_attendance(request: web.Request) -> web.Response:
+    on = service.today()
+    day = _parse_day(request.query.get("day"), on)
+    return web.json_response({"day": day.isoformat(),
+                              "present": await request.app[DB_KEY].attendance_on(_gym_id(request), day)})
+
+
+async def set_attendance(request: web.Request) -> web.Response:
+    """Отметить/снять посещение: {athlete_id, present, day?}."""
+    body = await _json_body(request)
+    try:
+        athlete_id = int(body.get("athlete_id"))
+    except (TypeError, ValueError):
+        raise ApiError(400, "Некорректный id")
+    await _athlete(request, athlete_id)
+    day = _parse_day(body.get("day"), service.today())
+    await request.app[DB_KEY].set_attendance(_gym_id(request), athlete_id, day, bool(body.get("present")),
+                                             request["user"].id)
+    return web.json_response({"ok": True})
+
+
+# ---------- обработчики: тарифы ----------
+async def list_tariffs(request: web.Request) -> web.Response:
+    return web.json_response([_tariff_json(t) for t in await request.app[DB_KEY].list_tariffs(_gym_id(request))])
+
+
+async def save_tariff(request: web.Request) -> web.Response:
+    gym_id = _require_role(request, *MANAGERS)
+    tariff_id = _int_param(request, "id") if "id" in request.match_info else None
+    name, kind, visits, price = service.clean_tariff(await _json_body(request))
+    saved = await request.app[DB_KEY].save_tariff(gym_id, tariff_id, name, kind, visits, price)
+    if saved is None:
+        raise ApiError(404, "Тариф не найден")
+    await _audit(request, f"{'Изменён' if tariff_id else 'Создан'} тариф {name}")
+    return web.json_response({"id": saved}, status=200 if tariff_id else 201)
+
+
+async def delete_tariff(request: web.Request) -> web.Response:
+    gym_id = _require_role(request, *MANAGERS)
+    if not await request.app[DB_KEY].delete_tariff(gym_id, _int_param(request, "id")):
+        raise ApiError(404, "Тариф не найден")
+    await _audit(request, "Удалён тариф")
+    return web.json_response({"ok": True})
+
+
+# ---------- обработчики: напоминания спортсменам и родителям ----------
+async def create_client_link(request: web.Request) -> web.Response:
+    athlete_id = _int_param(request, "id")
+    row = await _athlete(request, athlete_id)
+    token = await request.app[DB_KEY].create_client_link(_gym_id(request), athlete_id)
+    if token is None:
+        raise ApiError(404, "Спортсмен не найден")
+    return web.json_response({"link": f"https://t.me/{request.app[BOT_USERNAME_KEY]}?start=cl_{token}",
+                              "name": row["full_name"]}, status=201)
+
+
+async def remove_client(request: web.Request) -> web.Response:
+    athlete_id = _int_param(request, "id")
+    row = await _athlete(request, athlete_id)
+    if not await request.app[DB_KEY].remove_client(_gym_id(request), athlete_id, _int_param(request, "user_id")):
+        raise ApiError(404, "Подписчик не найден")
+    await _audit(request, f"Отключены напоминания: {row['full_name']}")
+    return web.json_response({"ok": True})
+
+
+# ---------- обработчики: выгрузка в Excel (владелец) ----------
+async def export_excel(request: web.Request) -> web.Response:
+    """Собирает Excel-файл и отправляет его владельцу в чат с ботом.
+    (Скачивание файлов внутри мини-приложения в Telegram работает не везде.)"""
+    gym_id = _require_owner(request)
+    send_file = request.app.get(SEND_FILE_KEY)
+    if send_file is None:
+        raise ApiError(503, "Выгрузка недоступна")
+    import export  # openpyxl нужен только здесь
+    db = request.app[DB_KEY]
+    on = service.today()
+    data = export.build_workbook(
+        gym_name=request["member"]["name"],
+        currency=request["member"]["currency"],
+        on=on,
+        athletes=await db.list_athletes(gym_id),
+        payments=await db.export_payments(gym_id),
+        attendance=await db.export_attendance(gym_id, on - timedelta(days=90)),
+    )
+    filename = f"oplaty_{on.isoformat()}.xlsx"
+    await send_file(request["user"].id, data, filename, f"Выгрузка «{request['member']['name']}» на {service.fmt_date(on)}")
+    await _audit(request, "Выгрузка в Excel")
+    return web.json_response({"ok": True})
+
+
 # ---------- обработчики: сотрудники и приглашения (владелец) ----------
 async def list_staff(request: web.Request) -> web.Response:
     db = request.app[DB_KEY]
@@ -610,11 +793,12 @@ async def list_audit(request: web.Request) -> web.Response:
     ])
 
 
-def create_app(db: Database, on_gym_created=None, bot_username: str = "bot") -> web.Application:
+def create_app(db: Database, on_gym_created=None, bot_username: str = "bot", send_file=None) -> web.Application:
     app = web.Application(middlewares=[errors_middleware, auth_middleware], client_max_size=64 * 1024)
     app[DB_KEY] = db
     app[GYM_CREATED_KEY] = on_gym_created
     app[BOT_USERNAME_KEY] = bot_username
+    app[SEND_FILE_KEY] = send_file
     app.router.add_get("/", index)
     app.router.add_get("/health", lambda _: web.Response(text="ok"))  # для проверок хостинга
     app.router.add_static("/static/", WEBAPP_DIR)
@@ -628,7 +812,17 @@ def create_app(db: Database, on_gym_created=None, bot_username: str = "bot") -> 
     app.router.add_delete("/api/athletes/{id}", delete_athlete)
     app.router.add_post("/api/athletes/{id}/renew", renew_athlete)
     app.router.add_post("/api/athletes/{id}/payments", create_payment)
+    app.router.add_post("/api/athletes/{id}/single", single_visit)
+    app.router.add_post("/api/athletes/{id}/client-link", create_client_link)
+    app.router.add_delete("/api/athletes/{id}/clients/{user_id}", remove_client)
     app.router.add_delete("/api/payments/{id}", delete_payment)
+    app.router.add_get("/api/attendance", get_attendance)
+    app.router.add_put("/api/attendance", set_attendance)
+    app.router.add_get("/api/tariffs", list_tariffs)
+    app.router.add_post("/api/tariffs", save_tariff)
+    app.router.add_put("/api/tariffs/{id}", save_tariff)
+    app.router.add_delete("/api/tariffs/{id}", delete_tariff)
+    app.router.add_post("/api/export", export_excel)
     app.router.add_post("/api/athletes/{id}/freezes", create_freeze)
     app.router.add_post("/api/freezes/{id}/stop", stop_freeze)
     app.router.add_delete("/api/freezes/{id}", delete_freeze)

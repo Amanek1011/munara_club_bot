@@ -9,6 +9,7 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
     BotCommand,
+    BufferedInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     MenuButtonDefault,
@@ -83,12 +84,62 @@ async def join_by_invite(message: Message, command: CommandObject) -> None:
             log.warning("Не удалось уведомить владельца %s: %s", owner_id, e)
 
 
+@router.message(CommandStart(deep_link=True, magic=F.args.startswith("cl_")))
+async def subscribe_client(message: Message, command: CommandObject) -> None:
+    """Спортсмен или родитель открыл ссылку t.me/<бот>?start=cl_<token> — подписка на напоминания."""
+    user = message.from_user
+    row = await db.link_client(command.args[3:], user.id, display_name(user))
+    if row is None:
+        await message.answer("Ссылка недействительна или устарела. Попросите в зале прислать новую.")
+        return
+    await message.answer(
+        f"Готово! Бот будет напоминать об оплате абонемента: {row['full_name']}, зал «{row['gym_name']}».\n\n"
+        + await client_status_text(user.id)
+        + "\n\nОтписаться: /stop"
+    )
+
+
+async def client_status_text(user_id: int) -> str:
+    """Статус абонементов, на которые подписан спортсмен или родитель."""
+    on = service.today()
+    lines = []
+    for c in await db.client_athletes(user_id):
+        a = await db.get_athlete(c["gym_id"], c["id"])
+        if a is None:
+            continue
+        st = service.athlete_status(a, on)
+        if st.code == "none":
+            text = "оплат пока нет"
+        elif st.code == "frozen":
+            text = f"абонемент заморожен, оплачено до {service.fmt_date(st.paid_until)}"
+        elif st.code == "overdue":
+            text = f"абонемент закончился {service.fmt_date(st.paid_until)}"
+        elif st.code == "used":
+            text = "занятия по абонементу закончились"
+        else:
+            text = f"оплачено до {service.fmt_date(st.paid_until)}"
+        if st.visits_left is not None and st.code in ("ok", "soon"):
+            text += f", осталось занятий: {st.visits_left}"
+        lines.append(f"• {a['full_name']} ({c['gym_name']}): {text}")
+    return "\n".join(lines)
+
+
+@router.message(Command("stop"))
+async def unsubscribe(message: Message) -> None:
+    removed = await db.unsubscribe_client(message.from_user.id)
+    await message.answer("Напоминания об оплате отключены." if removed else "Вы не подписаны на напоминания.")
+
+
 @router.message(CommandStart())
 async def start(message: Message) -> None:
     if not config.webapp_url:
         await message.answer("WEBAPP_URL не задан в .env — мини-приложение недоступно.")
         return
     member = await db.get_membership(message.from_user.id)
+    if member is None and (status := await client_status_text(message.from_user.id)):
+        # Спортсмен или родитель: показываем его абонементы
+        await message.answer(f"Ваши абонементы:\n{status}\n\nОтписаться от напоминаний: /stop")
+        return
     if member is not None:
         await message.answer(
             f"Учёт оплат зала «{member['name']}».\nВсё делается в приложении:",
@@ -173,6 +224,29 @@ async def send_gym_reminder(gym, today) -> None:
             log.warning("Не удалось отправить напоминание %s: %s", member["user_id"], e)
 
 
+async def send_client_reminders(gym, today) -> None:
+    """Напоминания спортсменам и родителям: каждое — один раз за период."""
+    subscribers = await db.clients_by_athlete(gym["id"])
+    if not subscribers:
+        return
+    for a in await db.list_athletes(gym["id"]):
+        users = subscribers.get(a["id"])
+        if not users:
+            continue
+        notice = service.client_notice({**a, "gym_name": gym["name"]}, today)
+        if notice is None or not await db.claim_notice(a["id"], notice[0]):
+            continue
+        for user_id in users:
+            try:
+                await bot.send_message(user_id, notice[1] + "\n\nОтписаться: /stop")
+            except TelegramAPIError as e:
+                log.warning("Не удалось напомнить подписчику %s: %s", user_id, e)
+
+
+async def send_file(user_id: int, data: bytes, filename: str, caption: str) -> None:
+    await bot.send_document(user_id, BufferedInputFile(data, filename=filename), caption=caption)
+
+
 async def reminders_loop() -> None:
     """Раз в минуту проверяет, не пора ли какому-нибудь залу отправить напоминание.
 
@@ -187,6 +261,10 @@ async def reminders_loop() -> None:
                     if reminder_due(now, gym) and await db.claim_reminder(gym["id"], now.date()):
                         log.info("Напоминание залу %s за %s", gym["id"], now.date())
                         await send_gym_reminder(gym, now.date())
+                    # Спортсменам и родителям — каждый день в то же время
+                    if (gym["client_reminders"] and now.time() >= gym["reminder_time"]
+                            and await db.claim_reminder(gym["id"], now.date(), "client_reminder")):
+                        await send_client_reminders(gym, now.date())
                 except Exception:
                     # Ошибка в одном зале не должна мешать остальным
                     log.exception("Ошибка напоминания зала %s", gym["id"])
@@ -201,6 +279,7 @@ async def setup_bot_ui() -> None:
     await bot.set_my_commands([
         BotCommand(command="start", description="Открыть приложение"),
         BotCommand(command="remind", description="Кто должен оплатить"),
+        BotCommand(command="stop", description="Отключить напоминания об оплате"),
     ])
     if config.webapp_url:
         menu_button = MenuButtonWebApp(text="Оплаты", web_app=WebAppInfo(url=config.webapp_url))
@@ -238,7 +317,7 @@ async def main() -> None:
     dp.include_router(router)
 
     bot_info = await bot.get_me()
-    app = create_app(db, on_gym_created=notify_gym_created, bot_username=bot_info.username)
+    app = create_app(db, on_gym_created=notify_gym_created, bot_username=bot_info.username, send_file=send_file)
     if config.use_webhook:
         SimpleRequestHandler(dispatcher=dp, bot=bot, secret_token=webhook_secret()).register(
             app, path=WEBHOOK_PATH

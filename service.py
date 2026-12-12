@@ -49,10 +49,11 @@ class Freeze:
 
 @dataclass(frozen=True)
 class PaymentStatus:
-    code: str              # 'none' | 'overdue' | 'soon' | 'ok' | 'frozen'
+    code: str              # 'none' | 'overdue' | 'used' | 'soon' | 'ok' | 'frozen'
     paid_until: date | None
     days_left: int | None  # < 0 — сколько дней просрочено
     freeze: Freeze | None = None  # текущая или запланированная заморозка
+    visits_left: int | None = None  # сколько занятий осталось (None — без ограничения)
 
 
 def paid_until(last_payment: date, freezes, on: date) -> date:
@@ -76,21 +77,37 @@ def current_freeze(last_payment: date | None, freezes, on: date) -> Freeze | Non
     return min(relevant, key=lambda f: f.start, default=None)
 
 
-def payment_status(last_payment: date | None, on: date, freezes=()) -> PaymentStatus:
+WARN_VISITS = 1  # «скоро заканчивается», когда осталось столько занятий или меньше
+
+
+def payment_status(last_payment: date | None, on: date, freezes=(),
+                   visit_limit: int | None = None, visits_used: int = 0) -> PaymentStatus:
+    """Статус абонемента. visit_limit — сколько занятий в абонементе (None — без ограничения):
+    абонемент заканчивается, когда кончился месяц ИЛИ израсходованы все занятия."""
     if last_payment is None:
         return PaymentStatus("none", None, None)
     until = paid_until(last_payment, freezes, on)
     freeze = current_freeze(last_payment, freezes, on)
     days_left = (until - on).days
+    visits_left = None if visit_limit is None else max(0, visit_limit - visits_used)
     if freeze is not None and freeze.is_active(on):
         code = "frozen"
     elif days_left < 0:
         code = "overdue"
-    elif days_left <= WARN_DAYS:
+    elif visits_left == 0:
+        code = "used"
+    elif days_left <= WARN_DAYS or (visits_left is not None and visits_left <= WARN_VISITS):
         code = "soon"
     else:
         code = "ok"
-    return PaymentStatus(code, until, days_left, freeze)
+    return PaymentStatus(code, until, days_left, freeze, visits_left)
+
+
+def athlete_status(a, on: date) -> PaymentStatus:
+    """Статус по строке спортсмена из базы (dict или asyncpg.Record)."""
+    get = a.get if hasattr(a, "get") else (lambda k, d=None: a[k] if k in a.keys() else d)
+    return payment_status(a["last_payment"], on, get("freezes", ()) or (),
+                          get("visit_limit"), get("visits_used") or 0)
 
 
 MAX_FREEZE_DAYS = 180
@@ -273,20 +290,22 @@ def fmt_date(d: date | None) -> str:
 
 def build_reminder_text(athletes, on: date) -> str | None:
     """Текст напоминания для администратора или None, если всё оплачено."""
-    overdue, soon, never = [], [], []
+    overdue, soon, never, used = [], [], [], []
     for a in athletes:
         # Замороженные (code 'frozen') в напоминание не попадают
-        st = payment_status(a["last_payment"], on, a.get("freezes", ()))
+        st = athlete_status(a, on)
         group = a.get("group_name")  # есть и у asyncpg.Record, и у dict
         name = f"{a['full_name']} ({group})" if group else a["full_name"]
         if st.code == "overdue":
             overdue.append((name, -st.days_left))
+        elif st.code == "used":
+            used.append(name)
         elif st.code == "soon":
             soon.append((name, st.days_left))
         elif st.code == "none":
             never.append(name)
 
-    if not (overdue or soon or never):
+    if not (overdue or soon or never or used):
         return None
 
     def section(title: str, lines: list[str], limit: int = 25) -> str:
@@ -305,6 +324,72 @@ def build_reminder_text(athletes, on: date) -> str | None:
         soon.sort(key=lambda x: x[1])
         parts.append(section("🟡 Скоро заканчивается",
                              [f"{n} — {'сегодня' if d == 0 else f'через {d} дн.'}" for n, d in soon]))
+    if used:
+        parts.append(section("🔴 Занятия по абонементу закончились", used))
     if never:
         parts.append(section("⚪ Нет ни одной оплаты", never))
     return "\n\n".join(parts)
+
+
+# ---------- напоминания спортсменам и родителям ----------
+CLIENT_WARN_DAYS = 3
+
+
+def client_notice(a, on: date) -> tuple[str, str] | None:
+    """Какое напоминание отправить спортсмену (или родителям): (ключ, текст) или None.
+
+    Ключ привязан к текущему периоду, поэтому каждое напоминание уходит один раз:
+    за 3 дня до конца, в день окончания/после него и когда закончились занятия."""
+    st = athlete_status(a, on)
+    name = a["full_name"]
+    gym = a.get("gym_name") or "зале"
+    if st.code in ("none", "frozen", "ok"):
+        return None
+    if st.code == "used":
+        return (f"used:{a['last_payment']}",
+                f"{name}: занятия по абонементу в «{gym}» закончились. "
+                "Чтобы продолжить тренировки, оплатите новый абонемент.")
+    if st.code == "overdue":
+        return (f"over:{st.paid_until}",
+                f"{name}: абонемент в «{gym}» закончился {fmt_date(st.paid_until)}. "
+                "Пожалуйста, оплатите следующий месяц.")
+    # soon
+    if st.days_left is not None and st.days_left <= CLIENT_WARN_DAYS:
+        when = "сегодня последний день" if st.days_left == 0 else f"осталось дней: {st.days_left}"
+        return (f"soon:{st.paid_until}",
+                f"{name}: абонемент в «{gym}» оплачен до {fmt_date(st.paid_until)} — {when}. "
+                "Не забудьте продлить.")
+    if st.visits_left is not None and st.visits_left <= WARN_VISITS:
+        return (f"visits:{a['last_payment']}",
+                f"{name}: в абонементе «{gym}» осталось занятий: {st.visits_left}.")
+    return None
+
+
+# ---------- тарифы ----------
+TARIFF_KINDS = {"month": "абонемент на месяц", "single": "разовое занятие"}
+
+
+def clean_tariff(body) -> tuple[str, str, int | None, Decimal | None]:
+    name = " ".join(str(body.get("name") or "").split())
+    if not name:
+        raise ValidationError("Введите название тарифа")
+    if len(name) > 60:
+        raise ValidationError("Название длиннее 60 символов")
+    kind = body.get("kind")
+    if kind not in TARIFF_KINDS:
+        raise ValidationError("Выберите вид тарифа")
+    visits = clean_visits(body.get("visits")) if kind == "month" else None
+    price = clean_amount(body.get("price"))
+    return name, kind, visits, price
+
+
+def clean_visits(value) -> int | None:
+    if value in (None, ""):
+        return None
+    try:
+        visits = int(value)
+    except (TypeError, ValueError):
+        raise ValidationError("Число занятий должно быть целым")
+    if not 1 <= visits <= 100:
+        raise ValidationError("Число занятий — от 1 до 100")
+    return visits

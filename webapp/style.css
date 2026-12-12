@@ -259,3 +259,14 @@ body.has-main .toast { bottom: calc(76px + env(safe-area-inset-bottom)); }
 .tg body.has-main .toast { bottom: 16px; }
 .toast span, .toast button { white-space: nowrap; }
 .toast button { color: #64b5f6; font-weight: 600; padding: 4px 0; }
+
+/* ---------- этап 3: посещения ---------- */
+.head-links { display: flex; gap: 14px; flex: none; }
+.here { color: var(--green); font-weight: 600; }
+.visit-days { display: flex; flex-wrap: wrap; gap: 6px; padding: 2px 0 4px; }
+.visit-days span {
+  padding: 4px 9px; border-radius: 8px; background: var(--card); font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.st-used { color: var(--red); }
+.filter.used b { color: var(--red); }
