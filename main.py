@@ -62,11 +62,7 @@ async def join_by_invite(message: Message, command: CommandObject) -> None:
     user = message.from_user
     status, data = await db.accept_invite(command.args[4:], user.id, display_name(user))
     if status == "member":
-        await message.answer(
-            f"Вы уже работаете в зале «{data['gym_name']}». "
-            "Чтобы перейти в другой зал, попросите владельца удалить вас из текущего.",
-            reply_markup=app_keyboard(),
-        )
+        await message.answer(f"Вы уже работаете в зале «{data['gym_name']}».", reply_markup=app_keyboard())
         return
     if status == "invalid":
         await message.answer(
@@ -75,8 +71,11 @@ async def join_by_invite(message: Message, command: CommandObject) -> None:
         )
         return
     role = service.ROLE_NAMES[data["role"]]
+    many = len(await db.list_memberships(user.id)) > 1
     await message.answer(
-        f"Готово! Вы — {role} в зале «{data['gym_name']}».\nОткройте приложение:",
+        f"Готово! Вы — {role} в зале «{data['gym_name']}».\n"
+        + ("Другие ваши залы переключаются в приложении: Настройки → Мои залы.\n" if many else "")
+        + "Откройте приложение:",
         reply_markup=app_keyboard(),
     )
     for owner_id in await db.owner_ids(data["gym_id"]):
@@ -139,8 +138,12 @@ async def start(message: Message) -> None:
         await message.answer(f"Ваши абонементы:\n{status}\n\nОтписаться от напоминаний: /stop")
         return
     if member is not None:
+        gyms = await db.list_memberships(message.from_user.id)
         await message.answer(
-            f"Учёт оплат зала «{member['name']}».\nВсё делается в приложении:",
+            (f"Учёт оплат зала «{member['name']}»." if len(gyms) == 1 else
+             "Ваши залы: " + ", ".join(f"«{g['name']}»" for g in gyms)
+             + f".\nСейчас открыт «{member['name']}», переключить: Настройки → Мои залы.")
+            + "\nВсё делается в приложении:",
             reply_markup=app_keyboard(),
         )
     elif can_create_gym(message.from_user.id):
@@ -363,6 +366,7 @@ async def send_gym_reminder(gym, today) -> None:
         text = service.build_reminder_text(visible_athletes(athletes, member["role"], member["group_ids"]), today)
         if text is None:
             continue
+        text = f"Зал «{gym['name']}»\n\n{text}"  # человек может работать в нескольких залах
         try:
             await bot.send_message(member["user_id"], text, reply_markup=app_keyboard())
         except TelegramAPIError as e:

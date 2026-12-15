@@ -207,7 +207,9 @@ async function runMain(action) {
 }
 
 // ---------- API ----------
-class AuthError extends Error {}
+class AuthError extends Error {
+  constructor(message, expired = false) { super(message); this.expired = expired; }
+}
 
 async function api(method, path, body) {
   const res = await fetch(path, {
@@ -220,8 +222,13 @@ async function api(method, path, body) {
   });
   let data = null;
   try { data = await res.json(); } catch (_) { /* пустой ответ */ }
-  if (res.status === 401 || res.status === 403) throw new AuthError(data?.error || "Нет доступа");
-  if (!res.ok) throw new Error(data?.error || `Ошибка ${res.status}`);
+  if (res.status === 401 || res.status === 403) throw new AuthError(data?.error || "Нет доступа", !!data?.expired);
+  if (!res.ok) {
+    const err = new Error(data?.error || `Ошибка ${res.status}`);
+    err.status = res.status;
+    err.data = data;
+    throw err;
+  }
   return data;
 }
 
@@ -295,6 +302,7 @@ const VIEWS = {
   athleteForm: (p) => renderAthleteForm(p.id),
   freezeForm: (p) => renderFreezeForm(p.id),
   groups: () => renderGroups(),
+  gyms: () => renderGyms(),
   groupForm: (p) => renderGroupForm(p.id),
 };
 
@@ -320,6 +328,8 @@ function showError(e) {
   if (e instanceof AuthError) {
     app.innerHTML = `<div class="empty">${esc(e.message)}</div>`;
     setMain(null);
+    // Вход действует час — дальше нужно открыть приложение заново (Telegram выдаст новый)
+    if (e.expired && inTelegramClient) setMain("Закрыть приложение", () => tg.close());
     if (inTelegramClient) tg.BackButton.hide();
     return;
   }
@@ -720,15 +730,20 @@ async function renderAthleteForm(id) {
       body.paid_on = form.paid_on.value || null;
       body.amount = form.amount.value || null;
     }
-    if (editing) {
-      await api("PUT", `/api/athletes/${id}`, body);
-      state.list = null;
-      back();
-    } else {
-      const res = await api("POST", "/api/athletes", body);
-      state.list = null;
-      replaceWith("detail", { id: res.id });
+    const save = (extra) => editing
+      ? api("PUT", `/api/athletes/${id}`, { ...body, ...extra })
+      : api("POST", "/api/athletes", { ...body, ...extra });
+    let res;
+    try {
+      res = await save({});
+    } catch (e) {
+      if (!e.data?.duplicate) throw e;
+      // Такое ФИО уже есть: бывают тёзки, поэтому спрашиваем, а не запрещаем
+      if (!await confirmDialog(`${e.message}\n\nНажмите OK, чтобы всё равно сохранить.`)) return;
+      res = await save({ force: true });
     }
+    state.list = null;
+    if (editing) back(); else replaceWith("detail", { id: res.id });
     haptic("success");
   });
 }
@@ -858,8 +873,10 @@ async function renderOnboarding() {
         Или попросите у него ссылку-приглашение.</div>`;
     return;
   }
+  const another = !!state.me.gym;  // уже работает в зале и создаёт ещё один
   app.innerHTML = `
-    <h1>Ваш зал</h1>
+    ${another ? backLink() : ""}
+    <h1>${another ? "Новый зал" : "Ваш зал"}</h1>
     <div class="meta">Создайте зал, чтобы вести учёт оплат. Группы и спортсменов добавите потом.</div>
     <form novalidate>
       <div class="form">
@@ -876,6 +893,7 @@ async function renderOnboarding() {
       ${formTail}
     </form>
   `;
+  if (another) bindBack();
   const form = app.querySelector("form");
   form.name.focus();
   let consent = false;
@@ -885,11 +903,7 @@ async function renderOnboarding() {
   bindForm(form, "Создать зал", async () => {
     if (!consent) throw new Error("Отметьте согласие спортсменов на хранение данных");
     await api("POST", "/api/gyms", { name: form.name.value, accept_terms: true });
-    state.me = await api("GET", "/api/me");
-    state.list = null;
-    state.stack = [{ view: "list", params: {} }];
-    haptic("success");
-    await render();
+    await openGym();
   });
 }
 
@@ -902,6 +916,47 @@ function planHint(plan) {
   if (plan.kind === "paid") return `до ${fmtDate(plan.until)}`;
   if (plan.kind === "unlimited") return "без ограничений";
   return `бесплатно · ${plan.athletes} из ${plan.limit}`;
+}
+
+// ---------- экран: мои залы ----------
+async function renderGyms() {
+  state.me = await api("GET", "/api/me");
+  const current = state.me.gym?.id;
+  app.innerHTML = `
+    ${backLink()}
+    <h1>Мои залы</h1>
+    <div class="meta">Нажмите на зал, чтобы перейти в него. Данные залов не смешиваются.</div>
+    <div class="list">${state.me.gyms.map((g) => `
+      <button class="choice ${g.id === current ? "active" : ""}" data-gym="${g.id}">
+        <span class="grow">${esc(g.name)}<div class="sub">${ROLE_NAMES[g.role]}${g.id === current ? " · открыт сейчас" : ""}</div></span>
+      </button>`).join("")}
+    </div>
+    <div class="hint">Чтобы работать ещё в одном зале, попросите его владельца добавить вас по Telegram ID
+      (${state.me.user.id}) или прислать ссылку-приглашение.</div>
+  `;
+  bindBack();
+  app.querySelectorAll("[data-gym]").forEach((el) => {
+    el.onclick = async () => {
+      const gymId = Number(el.dataset.gym);
+      if (gymId === current) { back(); return; }
+      try {
+        await api("POST", "/api/me/gym", { gym_id: gymId });
+        await openGym();
+        toast(`Открыт зал «${state.me.gym.name}»`);
+      } catch (e) { showError(e); }
+    };
+  });
+  if (state.me.can_create_gym) setMain("Создать ещё зал", () => go("onboarding"));
+}
+
+// Перейти в другой зал: заново загружаем всё и начинаем с главного экрана
+async function openGym() {
+  state.me = await api("GET", "/api/me");
+  state.list = null;
+  setGroup("all");
+  state.stack = [{ view: "list", params: {} }];
+  haptic("success");
+  await render();
 }
 
 // ---------- экран: подписка ----------
@@ -980,7 +1035,9 @@ async function renderSettings() {
   const gym = state.me.gym;
   const owner = isOwner();
   const chosen = new Set(gym.reminder_days);
+  const myGyms = state.me.gyms || [];
   const links = [
+    myGyms.length > 1 || state.me.can_create_gym ? ["gyms", "Мои залы", myGyms.length > 1 ? myGyms.length : ""] : null,
     ["groups", role() === "trainer" ? "Мои группы" : "Группы", groups().length],
     owner ? ["staff", "Тренеры и сотрудники", ""] : null,
     owner ? ["audit", "Журнал действий", ""] : null,
@@ -1031,6 +1088,7 @@ async function renderSettings() {
   bindBack();
   const on = (key, view) => { const el = app.querySelector(`[data-action=${key}]`); if (el) el.onclick = () => go(view); };
   on("groups", "groups");
+  on("gyms", "gyms");
   on("staff", "staff");
   on("audit", "audit");
   on("plan", "plan");

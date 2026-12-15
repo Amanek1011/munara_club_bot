@@ -28,7 +28,9 @@ from db import Database, GymSettings
 log = logging.getLogger(__name__)
 
 WEBAPP_DIR = Path(__file__).parent / "webapp"
-INIT_DATA_MAX_AGE = timedelta(hours=24)
+# Вход в мини-приложение действует час: данные входа подписаны Telegram для одного конкретного
+# человека, а через час их уже нельзя использовать — нужно открыть приложение заново
+INIT_DATA_MAX_AGE = timedelta(hours=1)
 
 DB_KEY = web.AppKey("db", Database)
 # Необязательный обработчик «создан новый зал» (бот уведомляет владельцев бота)
@@ -46,14 +48,15 @@ MANAGERS = ("owner", "admin")
 
 
 class ApiError(Exception):
-    def __init__(self, status: int, message: str):
+    def __init__(self, status: int, message: str, **extra):
         super().__init__(message)
         self.status = status
         self.message = message
+        self.extra = extra
 
 
-def _json_error(status: int, message: str) -> web.Response:
-    return web.json_response({"error": message}, status=status)
+def _json_error(status: int, message: str, **extra) -> web.Response:
+    return web.json_response({"error": message, **extra}, status=status)
 
 
 @web.middleware
@@ -61,7 +64,7 @@ async def errors_middleware(request: web.Request, handler):
     try:
         response = await handler(request)
     except ApiError as e:
-        return _json_error(e.status, e.message)
+        return _json_error(e.status, e.message, **e.extra)
     except service.ValidationError as e:
         return _json_error(400, str(e))
     except web.HTTPException as e:
@@ -95,7 +98,7 @@ async def auth_middleware(request: web.Request, handler):
     if auth_date.tzinfo is None:
         auth_date = auth_date.replace(tzinfo=timezone.utc)
     if datetime.now(timezone.utc) - auth_date > INIT_DATA_MAX_AGE:
-        raise ApiError(401, "Сессия устарела, откройте приложение заново")
+        raise ApiError(401, "Прошёл час с открытия приложения. Закройте его и откройте заново.", expired=True)
 
     if data.user is None:
         raise ApiError(403, "Нет доступа")
@@ -291,19 +294,31 @@ async def index(request: web.Request) -> web.FileResponse:
 async def me(request: web.Request) -> web.Response:
     """Кто я и в каком зале. Мини-приложение вызывает это первым."""
     user = request["user"]
+    gyms = await request.app[DB_KEY].list_memberships(user.id)
     return web.json_response({
         "user": {"id": user.id, "first_name": user.first_name},
         "gym": _gym_json(request["member"]),
+        "gyms": [{"id": g["id"], "name": g["name"], "role": g["role"]} for g in gyms],
         "can_create_gym": config.open_registration or user.id in config.admin_ids,
         "free_athletes": config.free_athletes,
     })
 
 
+async def switch_gym(request: web.Request) -> web.Response:
+    """Переключиться на другой зал, в котором пользователь работает."""
+    body = await _json_body(request)
+    try:
+        gym_id = int(body.get("gym_id"))
+    except (TypeError, ValueError):
+        raise ApiError(400, "Не выбран зал")
+    if not await request.app[DB_KEY].set_active_gym(request["user"].id, gym_id):
+        raise ApiError(404, "Вы не работаете в этом зале")
+    return web.json_response({"ok": True})
+
+
 async def create_gym(request: web.Request) -> web.Response:
-    """Регистрация нового зала: пользователь становится его владельцем."""
+    """Регистрация нового зала: пользователь становится его владельцем (можно и второй зал)."""
     user = request["user"]
-    if request["member"] is not None:
-        raise ApiError(409, "Вы уже работаете в зале")
     if not (config.open_registration or user.id in config.admin_ids):
         raise ApiError(403, "Регистрация новых залов закрыта — напишите владельцу бота")
     body = await _json_body(request)
@@ -314,8 +329,6 @@ async def create_gym(request: web.Request) -> web.Response:
     # Залы владельцев бота — без ограничений
     gym_id = await request.app[DB_KEY].create_gym(user.id, name, settings, _display_name(user),
                                                   free_forever=user.id in config.admin_ids)
-    if gym_id is None:
-        raise ApiError(409, "Вы уже работаете в зале")
     log.info("Пользователь %s создал зал %s «%s»", user.id, gym_id, name)
     on_gym_created = request.app.get(GYM_CREATED_KEY)
     if on_gym_created is not None:
@@ -408,6 +421,24 @@ async def get_athlete(request: web.Request) -> web.Response:
     return web.json_response(data)
 
 
+async def _check_same_name(request: web.Request, gym_id: int, name: str, exclude_id: int | None, body: dict) -> None:
+    """Спортсмен с таким ФИО уже есть — спрашиваем подтверждение (бывают тёзки), иначе 409."""
+    if body.get("force") is True:
+        return
+    other = await request.app[DB_KEY].same_name(gym_id, name, exclude_id)
+    if other is None:
+        return
+    where = ""
+    if _visible(request, other["group_id"]):  # чужую группу тренеру не раскрываем
+        if other["group_name"]:
+            where = f" (группа «{other['group_name']}»"
+            where += f", {service.fmt_date(other['birth_date'])})" if other["birth_date"] else ")"
+        elif other["birth_date"]:
+            where = f" ({service.fmt_date(other['birth_date'])})"
+    raise ApiError(409, f"Спортсмен «{other['full_name']}» уже есть{where}. Это другой человек с таким же ФИО?",
+                   duplicate=True)
+
+
 async def create_athlete(request: web.Request) -> web.Response:
     db = request.app[DB_KEY]
     gym_id = _gym_id(request)
@@ -420,6 +451,7 @@ async def create_athlete(request: web.Request) -> web.Response:
     group_id = await _clean_group(request, body.get("group_id"))
     paid_on = service.clean_paid_on(body["paid_on"]) if body.get("paid_on") else None
     amount = service.clean_amount(body.get("amount")) if paid_on else None
+    await _check_same_name(request, gym_id, name, None, body)
 
     athlete_id = await db.add_athlete(gym_id, name, birth, group_id, paid_on, amount)
     await _audit(request, f"Добавлен спортсмен {name}"
@@ -436,6 +468,8 @@ async def update_athlete(request: web.Request) -> web.Response:
     name = service.clean_name(body.get("full_name"))
     birth = service.clean_birth_date(body.get("birth_date"))
     group_id = await _clean_group(request, body.get("group_id"))
+    if name.lower() != old["full_name"].lower():
+        await _check_same_name(request, gym_id, name, athlete_id, body)
     if not await db.update_athlete(gym_id, athlete_id, name, birth, group_id):
         raise ApiError(404, "Спортсмен не найден")
     await _audit(request, f"Изменены данные: {old['full_name']}"
@@ -577,6 +611,8 @@ async def approve_group(request: web.Request) -> web.Response:
     row = await request.app[DB_KEY].approve_group(gym_id, _int_param(request, "id"))
     if row is None:
         raise ApiError(404, "Заявка не найдена")
+    if row == "exists":
+        raise ApiError(409, "Группа с таким названием уже есть. Отклоните заявку или переименуйте существующую группу.")
     await _audit(request, f"Подтверждена группа {row['name']}")
     await _notify(request, [row["requested_by"]], f"Группа «{row['name']}» подтверждена — можно добавлять спортсменов.")
     return web.json_response({"ok": True})
@@ -697,7 +733,7 @@ async def add_staff(request: web.Request) -> web.Response:
     role = service.clean_role(body.get("role"), allowed=("admin", "trainer"))
     group_ids = await _clean_staff_groups(request, role, body.get("group_ids"))
     if await db.add_staff(gym_id, user_id, role, group_ids, name, request["user"].id) == "member":
-        raise ApiError(409, "Этот пользователь уже работает в зале (в этом или другом)")
+        raise ApiError(409, "Этот человек уже работает в вашем зале")
     await _audit(request, f"Добавлен сотрудник {name} (ID {user_id}): {service.ROLE_NAMES[role]}")
     await _notify(request, [user_id], f"Вас добавили в зал «{request['member']['name']}» "
                                       f"как {service.ROLE_NAMES[role]}. Нажмите /start, чтобы открыть приложение.")
@@ -776,6 +812,7 @@ def create_app(db: Database, on_gym_created=None, bot_username: str = "bot", sen
     app.router.add_static("/static/", WEBAPP_DIR)
     app.router.add_get("/api/me", me)
     app.router.add_post("/api/gyms", create_gym)
+    app.router.add_post("/api/me/gym", switch_gym)
     app.router.add_put("/api/gym", update_gym)
     app.router.add_delete("/api/gym", delete_gym)
     app.router.add_post("/api/plan/invoice", plan_invoice)

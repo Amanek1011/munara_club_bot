@@ -46,12 +46,28 @@ CREATE TABLE IF NOT EXISTS gyms (
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- Сотрудники залов (пока один пользователь — один зал)
+-- Сотрудники залов. Один человек может работать в нескольких залах
 CREATE TABLE IF NOT EXISTS staff (
-    user_id    BIGINT PRIMARY KEY,
+    user_id    BIGINT NOT NULL,
     gym_id     INTEGER NOT NULL REFERENCES gyms(id) ON DELETE CASCADE,
     role       VARCHAR(10) NOT NULL DEFAULT 'owner',
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (gym_id, user_id)
+);
+-- Раньше ключом был только user_id (один человек — один зал)
+DO $$
+BEGIN
+    IF (SELECT array_length(conkey, 1) FROM pg_constraint
+        WHERE conrelid = 'staff'::regclass AND contype = 'p') = 1 THEN
+        ALTER TABLE staff DROP CONSTRAINT staff_pkey;
+        ALTER TABLE staff ADD PRIMARY KEY (gym_id, user_id);
+    END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS staff_user_idx ON staff (user_id);
+-- Какой из своих залов пользователь открыл последним
+CREATE TABLE IF NOT EXISTS user_gym (
+    user_id BIGINT PRIMARY KEY,
+    gym_id  INTEGER NOT NULL REFERENCES gyms(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS staff_gym_idx ON staff (gym_id);
 ALTER TABLE staff ADD COLUMN IF NOT EXISTS name VARCHAR(100);
@@ -96,10 +112,13 @@ ALTER TABLE groups ALTER COLUMN group_name SET NOT NULL;
 ALTER TABLE groups ADD COLUMN IF NOT EXISTS gym_id INTEGER REFERENCES gyms(id) ON DELETE CASCADE;
 -- Название группы уникально внутри зала (раньше было уникально глобально)
 DROP INDEX IF EXISTS groups_name_uq;
-CREATE UNIQUE INDEX IF NOT EXISTS groups_gym_name_uq ON groups (gym_id, lower(group_name));
 -- Группы, созданные тренером, ждут подтверждения владельца (status 'pending')
 ALTER TABLE groups ADD COLUMN IF NOT EXISTS status VARCHAR(10) NOT NULL DEFAULT 'active';
 ALTER TABLE groups ADD COLUMN IF NOT EXISTS requested_by BIGINT;
+-- Название уникально только среди подтверждённых групп: заявка тренера его не занимает
+DROP INDEX IF EXISTS groups_gym_name_uq;
+CREATE UNIQUE INDEX IF NOT EXISTS groups_gym_active_name_uq ON groups (gym_id, lower(group_name))
+    WHERE status = 'active';
 
 CREATE TABLE IF NOT EXISTS athletes (
     id           SERIAL PRIMARY KEY,
@@ -306,29 +325,54 @@ class Database:
         )
 
     async def get_membership(self, user_id: int) -> asyncpg.Record | None:
-        """Зал пользователя, его роль и группы (для тренера), или None, если он ни в одном зале."""
+        """Текущий зал пользователя (последний открытый), его роль и группы (для тренера),
+        или None, если он ни в одном зале."""
         return await self.pool.fetchrow(
             f"""SELECT {GYM_COLUMNS}, s.role, s.group_ids, s.name AS staff_name
-                FROM staff s JOIN gyms g ON g.id = s.gym_id WHERE s.user_id = $1""",
+                FROM staff s JOIN gyms g ON g.id = s.gym_id
+                LEFT JOIN user_gym u ON u.user_id = s.user_id AND u.gym_id = s.gym_id
+                WHERE s.user_id = $1
+                ORDER BY (u.gym_id IS NOT NULL) DESC, s.created_at, g.id LIMIT 1""",
             user_id,
         )
 
+    async def list_memberships(self, user_id: int) -> list[asyncpg.Record]:
+        """Все залы пользователя — для переключателя залов."""
+        return await self.pool.fetch(
+            """SELECT g.id, g.name, s.role FROM staff s JOIN gyms g ON g.id = s.gym_id
+               WHERE s.user_id = $1 ORDER BY lower(g.name), g.id""",
+            user_id,
+        )
+
+    async def set_active_gym(self, user_id: int, gym_id: int) -> bool:
+        """Переключиться на другой свой зал. False — пользователь в нём не работает."""
+        row = await self.pool.fetchval(
+            """INSERT INTO user_gym (user_id, gym_id)
+               SELECT $1, $2 WHERE EXISTS (SELECT 1 FROM staff WHERE user_id = $1 AND gym_id = $2)
+               ON CONFLICT (user_id) DO UPDATE SET gym_id = EXCLUDED.gym_id RETURNING gym_id""",
+            user_id, gym_id,
+        )
+        return row is not None
+
+    @staticmethod
+    async def _set_active(conn, user_id: int, gym_id: int) -> None:
+        await conn.execute(
+            """INSERT INTO user_gym (user_id, gym_id) VALUES ($1, $2)
+               ON CONFLICT (user_id) DO UPDATE SET gym_id = EXCLUDED.gym_id""",
+            user_id, gym_id,
+        )
+
     async def create_gym(self, user_id: int, name: str, settings: GymSettings,
-                         staff_name: str | None = None, free_forever: bool = False) -> int | None:
-        """Создаёт зал, пользователь становится владельцем. None — он уже работает в зале."""
-        try:
-            async with self.pool.acquire() as conn, conn.transaction():
-                gym_id = await self._insert_gym(conn, name, settings, user_id, free_forever, terms=True)
-                added = await conn.fetchval(
-                    """INSERT INTO staff (user_id, gym_id, role, name) VALUES ($1, $2, 'owner', $3)
-                       ON CONFLICT (user_id) DO NOTHING RETURNING user_id""",
-                    user_id, gym_id, staff_name,
-                )
-                if added is None:
-                    raise _AlreadyMember()  # откатывает транзакцию: лишний зал не создаётся
-                return gym_id
-        except _AlreadyMember:
-            return None
+                         staff_name: str | None = None, free_forever: bool = False) -> int:
+        """Создаёт зал, пользователь становится владельцем, и зал сразу становится текущим."""
+        async with self.pool.acquire() as conn, conn.transaction():
+            gym_id = await self._insert_gym(conn, name, settings, user_id, free_forever, terms=True)
+            await conn.execute(
+                "INSERT INTO staff (user_id, gym_id, role, name) VALUES ($1, $2, 'owner', $3)",
+                user_id, gym_id, staff_name,
+            )
+            await self._set_active(conn, user_id, gym_id)
+            return gym_id
 
     async def update_gym(self, gym_id: int, name: str, currency: str, reminder_time: time,
                          reminder_days: list[int], client_reminders: bool = True) -> None:
@@ -347,7 +391,10 @@ class Database:
         return [r["user_id"] for r in rows]
 
     async def set_staff_name(self, user_id: int, name: str) -> None:
-        await self.pool.execute("UPDATE staff SET name = $2 WHERE user_id = $1", user_id, name)
+        # Только там, где владелец не задал имя сам
+        await self.pool.execute(
+            "UPDATE staff SET name = $2 WHERE user_id = $1 AND (name IS NULL OR name = '')", user_id, name
+        )
 
     async def owner_ids(self, gym_id: int) -> list[int]:
         rows = await self.pool.fetch("SELECT user_id FROM staff WHERE gym_id = $1 AND role = 'owner'", gym_id)
@@ -381,7 +428,7 @@ class Database:
         async with self.pool.acquire() as conn, conn.transaction():
             added = await conn.fetchval(
                 """INSERT INTO staff (user_id, gym_id, role, group_ids, name) VALUES ($1, $2, $3, $4, $5)
-                   ON CONFLICT (user_id) DO NOTHING RETURNING user_id""",
+                   ON CONFLICT (gym_id, user_id) DO NOTHING RETURNING user_id""",
                 user_id, gym_id, role, group_ids if role == "trainer" else [], name,
             )
             return "ok" if added is not None else "member"
@@ -440,16 +487,9 @@ class Database:
     async def accept_invite(self, token: str, user_id: int, name: str) -> tuple[str, asyncpg.Record | None]:
         """Сотрудник открыл ссылку. Возвращает (статус, данные):
         'ok' — добавлен (данные: gym_id, gym_name, role);
-        'member' — уже работает в зале (данные: его зал);
+        'member' — уже работает в этом зале (данные: зал);
         'invalid' — ссылки нет, она использована или истекла."""
         async with self.pool.acquire() as conn, conn.transaction():
-            current = await conn.fetchrow(
-                """SELECT g.id AS gym_id, g.name AS gym_name, s.role FROM staff s
-                   JOIN gyms g ON g.id = s.gym_id WHERE s.user_id = $1""",
-                user_id,
-            )
-            if current is not None:
-                return "member", current
             inv = await conn.fetchrow(
                 """SELECT i.gym_id, i.role, i.group_ids, g.name AS gym_name
                    FROM invites i JOIN gyms g ON g.id = i.gym_id
@@ -459,10 +499,18 @@ class Database:
             )
             if inv is None:
                 return "invalid", None
+            current = await conn.fetchrow(
+                """SELECT g.id AS gym_id, g.name AS gym_name, s.role FROM staff s
+                   JOIN gyms g ON g.id = s.gym_id WHERE s.user_id = $1 AND s.gym_id = $2""",
+                user_id, inv["gym_id"],
+            )
+            if current is not None:
+                return "member", current  # ссылка остаётся неиспользованной
             await conn.execute(
                 "INSERT INTO staff (user_id, gym_id, role, group_ids, name) VALUES ($1, $2, $3, $4, $5)",
                 user_id, inv["gym_id"], inv["role"], inv["group_ids"], name,
             )
+            await self._set_active(conn, user_id, inv["gym_id"])
             await conn.execute(
                 "UPDATE invites SET used_by = $2, used_at = now() WHERE token = $1", token, user_id
             )
@@ -548,7 +596,7 @@ class Database:
         """Группы, которые тренеры попросили создать (ждут подтверждения владельца)."""
         return await self.pool.fetch(
             """SELECT g.group_id AS id, g.group_name AS name, g.requested_by, s.name AS trainer_name
-               FROM groups g LEFT JOIN staff s ON s.user_id = g.requested_by
+               FROM groups g LEFT JOIN staff s ON s.user_id = g.requested_by AND s.gym_id = g.gym_id
                WHERE g.gym_id = $1 AND g.status = 'pending' AND ($2::bigint IS NULL OR g.requested_by = $2)
                ORDER BY g.created_at""",
             gym_id, requested_by,
@@ -560,7 +608,14 @@ class Database:
         ))
 
     async def add_group(self, gym_id: int, name: str, requested_by: int | None = None) -> int | None:
-        """None — группа с таким названием уже есть. requested_by — тренер: группа ждёт подтверждения."""
+        """None — группа с таким названием уже есть. requested_by — тренер: группа ждёт подтверждения
+        (заявка не занимает название, пока её не подтвердили)."""
+        if requested_by and await self.pool.fetchval(
+            """SELECT 1 FROM groups WHERE gym_id = $1 AND lower(group_name) = lower($2)
+               AND (status = 'active' OR requested_by = $3)""",
+            gym_id, name, requested_by,
+        ):
+            return None
         try:
             return await self.pool.fetchval(
                 """INSERT INTO groups (gym_id, group_name, status, requested_by) VALUES ($1, $2, $3, $4)
@@ -570,8 +625,15 @@ class Database:
         except asyncpg.UniqueViolationError:
             return None
 
-    async def approve_group(self, gym_id: int, group_id: int) -> asyncpg.Record | None:
-        """Подтверждает группу тренера и сразу закрепляет её за ним. None — такой заявки нет."""
+    async def approve_group(self, gym_id: int, group_id: int) -> asyncpg.Record | str | None:
+        """Подтверждает группу тренера и сразу закрепляет её за ним.
+        None — такой заявки нет; 'exists' — группа с таким названием уже есть."""
+        try:
+            return await self._approve_group(gym_id, group_id)
+        except asyncpg.UniqueViolationError:
+            return "exists"
+
+    async def _approve_group(self, gym_id: int, group_id: int) -> asyncpg.Record | None:
         async with self.pool.acquire() as conn, conn.transaction():
             row = await conn.fetchrow(
                 """UPDATE groups SET status = 'active' WHERE group_id = $1 AND gym_id = $2 AND status = 'pending'
@@ -683,6 +745,16 @@ class Database:
                 )
                 await self._sync_last_payment(conn, athlete_id)
         return athlete_id
+
+    async def same_name(self, gym_id: int, full_name: str, exclude_id: int | None = None) -> asyncpg.Record | None:
+        """Спортсмен зала с таким же ФИО (без учёта регистра) — чтобы не завести двойника."""
+        return await self.pool.fetchrow(
+            """SELECT a.id, a.full_name, a.group_id, g.group_name, a.birth_date FROM athletes a
+               LEFT JOIN groups g ON g.group_id = a.group_id
+               WHERE a.gym_id = $1 AND lower(a.full_name) = lower($2) AND a.id <> COALESCE($3, 0)
+               ORDER BY a.id LIMIT 1""",
+            gym_id, full_name, exclude_id,
+        )
 
     async def update_athlete(
         self, gym_id: int, athlete_id: int, full_name: str, birth_date: date | None, group_id: int | None
@@ -958,7 +1030,3 @@ class Database:
                WHERE id = $1""",
             athlete_id,
         )
-
-
-class _AlreadyMember(Exception):
-    """Пользователь уже работает в зале — откатываем создание второго."""
