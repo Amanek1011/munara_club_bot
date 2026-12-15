@@ -6,7 +6,6 @@ const app = document.getElementById("app");
 
 const STATUS = {
   overdue: { label: "Должники", order: 0 },
-  used:    { label: "Нет занятий", order: 1 },
   soon:    { label: "Скоро", order: 2 },
   none:    { label: "Без оплаты", order: 3 },
   frozen:  { label: "Заморожены", order: 4 },
@@ -89,17 +88,11 @@ function age(birthIso, todayIso) {
   return ty - by - (tm < bm || (tm === bm && td < bd) ? 1 : 0);
 }
 
-const visits = (n) => `${n} ${plural(n, "занятие", "занятия", "занятий")}`;
-
 function statusText(a) {
-  const left = a.visits_left != null ? ` · осталось ${visits(a.visits_left)}` : "";
   switch (a.status) {
     case "overdue": return `Просрочено на ${days(-a.days_left)}`;
-    case "used": return "Занятия закончились";
-    case "soon":
-      if (a.days_left > 5) return `Оплачено до ${fmtDate(a.paid_until)}${left}`;  // мало занятий
-      return (a.days_left === 0 ? "Сегодня последний день" : `Осталось ${days(a.days_left)}`) + left;
-    case "ok": return `Оплачено до ${fmtDate(a.paid_until)}${left}`;
+    case "soon": return a.days_left === 0 ? "Сегодня последний день" : `Осталось ${days(a.days_left)}`;
+    case "ok": return `Оплачено до ${fmtDate(a.paid_until)}`;
     case "frozen": return a.freeze.end ? `Заморожен до ${fmtDate(a.freeze.end)}` : `Заморожен с ${fmtDate(a.freeze.start)}`;
     default: return "Нет оплат";
   }
@@ -117,22 +110,6 @@ function groups() {
   return state.list ? state.list.groups : [];
 }
 
-function tariffs(kind) {
-  const all = state.list ? state.list.tariffs : [];
-  return kind ? all.filter((t) => t.kind === kind) : all;
-}
-
-function tariffLabel(t) {
-  const parts = t.kind === "single" ? [] : [t.visits ? visits(t.visits) : "без ограничений"];
-  if (t.price != null) parts.push(fmtMoney(t.price));
-  return parts.length ? `${t.name} · ${parts.join(", ")}` : t.name;
-}
-
-function tariffOptions(kind, selected, emptyLabel = "Без тарифа") {
-  return `<option value="">${emptyLabel}</option>` + tariffs(kind).map((t) =>
-    `<option value="${t.id}" ${t.id === selected ? "selected" : ""}>${esc(tariffLabel(t))}</option>`).join("");
-}
-
 // Отправить ссылку через «Поделиться» Telegram
 function shareLink(link, text) {
   const url = `https://t.me/share/url?url=${encodeURIComponent(link)}&text=${encodeURIComponent(text)}`;
@@ -144,7 +121,7 @@ const ROLE_NAMES = { owner: "Владелец", admin: "Администрато
 const ROLE_HINTS = {
   owner: "Всё, включая доход, настройки зала, сотрудников и журнал.",
   admin: "Спортсмены, оплаты, заморозки и группы. Не видит доход и настройки.",
-  trainer: "Только спортсмены своих групп: отмечает оплаты и заморозки, добавляет новых в свои группы.",
+  trainer: "Только спортсмены своих групп: отмечает оплаты и заморозки, добавляет новых. Новую группу может попросить — её подтверждает владелец.",
 };
 const role = () => state.me.gym.role;
 const isOwner = () => role() === "owner";
@@ -292,8 +269,8 @@ function updateBackButton() {
 }
 
 function backLink() {
-  // В Telegram есть системная кнопка «Назад», в браузере рисуем свою
-  return inTelegramClient ? "" : `<button class="back" data-action="back">‹ Назад</button>`;
+  // Своя кнопка «Назад» на каждом экране (системная кнопка Telegram есть не везде и её плохо видно)
+  return `<button class="back" data-action="back">‹ Назад</button>`;
 }
 
 function bindBack() {
@@ -306,20 +283,16 @@ const VIEWS = {
   settings: () => renderSettings(),
   plan: () => renderPlan(),
   deleteGym: () => renderDeleteGym(),
-  attendance: () => renderAttendance(),
-  singleForm: (p) => renderSingleForm(p.id),
   clients: (p) => renderClients(p.id),
-  tariffs: () => renderTariffs(),
-  tariffForm: () => renderTariffForm(),
   staff: () => renderStaff(),
   staffForm: () => renderStaffForm(),
   inviteForm: () => renderInviteForm(),
+  staffAdd: () => renderStaffAdd(),
   inviteLink: () => renderInviteLink(),
   audit: () => renderAudit(),
   list: () => renderList(),
   detail: (p) => renderDetail(p.id),
   athleteForm: (p) => renderAthleteForm(p.id),
-  payForm: (p) => renderPayForm(p.id),
   freezeForm: (p) => renderFreezeForm(p.id),
   groups: () => renderGroups(),
   groupForm: (p) => renderGroupForm(p.id),
@@ -378,10 +351,7 @@ async function renderList() {
     <header class="page-head">
       <div class="head-row">
         <h1>${esc(state.me.gym.name)}</h1>
-        <span class="head-links">
-          <button class="link" data-action="attendance">Посещения</button>
-          <button class="link" data-action="settings">Настройки</button>
-        </span>
+        <button class="link" data-action="settings">Настройки</button>
       </div>
       <div class="meta" id="subtitle"></div>
     </header>
@@ -389,7 +359,8 @@ async function renderList() {
       ${tabs.map(([key, label, n]) => `
         <button class="group-tab ${String(state.group) === String(key) ? "active" : ""}" data-group="${key}">
           ${esc(label)} <span>${n}</span></button>`).join("")}
-      ${canManage() ? `<button class="group-tab edit" data-action="groups">${hasGroups ? "Изменить группы" : "+ Добавить группу"}</button>` : ""}
+      <button class="group-tab edit" data-action="groups">${canManage()
+        ? (hasGroups ? "Изменить группы" : "+ Добавить группу") : "+ Новая группа"}</button>
     </div>
     <div class="toolbar">
       <div class="search-row">
@@ -423,7 +394,6 @@ async function renderList() {
     drawRows();
   };
   app.querySelector("[data-action=settings]").onclick = () => go("settings");
-  app.querySelector("[data-action=attendance]").onclick = () => go("attendance", { day: todayIso() });
   const search = app.querySelector(".search");
   // Перерисовываем только список, чтобы поле поиска не теряло фокус
   search.oninput = () => { state.search = search.value; drawRows(); };
@@ -444,7 +414,7 @@ function drawSummary() {
     people(list.length) + (income ? ` · в ${month} получено ${fmtMoney(income)}` : "");
 
   const count = (key) => key === "all" ? list.length : list.filter((a) => a.status === key).length;
-  const keys = ["all", "overdue", "used", "soon", "ok", "frozen", "none"]
+  const keys = ["all", "overdue", "soon", "ok", "frozen", "none"]
     .filter((key) => key === "all" || key === state.filter || count(key) > 0);
   const el = document.getElementById("filters");
   el.innerHTML = keys.map((key) => `
@@ -466,7 +436,7 @@ function rowHtml(a, num, showGroup) {
       <button class="row" data-id="${a.id}">
         <span class="num">${num}</span>
         <span class="row-main">
-          <span class="row-name">${esc(a.full_name)}${state.list.present.includes(a.id) ? ` <span class="here" title="Был сегодня">✓</span>` : ""}</span>
+          <span class="row-name">${esc(a.full_name)}</span>
           <span class="row-sub st-${a.status}">${statusText(a)}</span>
           ${showGroup ? `<span class="row-group">${a.group_name ? esc(a.group_name) : "Без группы"}</span>` : ""}
         </span>
@@ -497,7 +467,9 @@ function drawRows() {
   if (!visible.length) {
     rows.innerHTML = `<div class="empty">${state.list.athletes.length
       ? "Никого не найдено"
-      : "Пока никого нет. Добавьте первого спортсмена. Группы (например, по времени тренировок) создаются в настройках."}</div>`;
+      : role() === "trainer" && !groups().length
+        ? "У вас пока нет групп. Нажмите «+ Новая группа» — владелец зала подтвердит её, и можно будет добавлять спортсменов."
+        : "Пока никого нет. Добавьте первого спортсмена. Группы (например, по времени тренировок) создаются в настройках."}</div>`;
   } else if (state.sort === "group" && groups().length) {
     // Заголовок с названием группы, нумерация внутри каждой группы своя
     rows.innerHTML = splitByGroup(visible).map((block) => `
@@ -533,18 +505,13 @@ async function renderDetail(id) {
     a.freeze ? [frozen ? "Заморозка" : "Заморозка с", frozen
       ? `${freezeRange(a.freeze)}<div class="sub">${days(a.freeze.days)} ${a.freeze.end ? "" : "на сегодня"}</div>`
       : freezeRange(a.freeze)] : null,
-    a.visit_limit != null && a.last_payment ? ["Занятия", `${a.visits_used} из ${a.visit_limit}`] : null,
-    a.membership?.tariff ? ["Тариф", esc(a.membership.tariff)] : null,
     a.last_amount != null ? ["Сумма", fmtMoney(a.last_amount)] : null,
     ["Напоминания", a.subscribers.length
       ? `${a.subscribers.length === 1 ? "1 человек" : a.subscribers.length + " чел."} в Telegram` : "не подключены"],
   ].filter(Boolean);
-  const visitedToday = a.visits[0] === todayIso();
+
 
   const actions = [
-    ["visit", visitedToday ? "Был сегодня ✓ — снять отметку" : "Отметить посещение сегодня"],
-    ["single", "Разовое занятие"],
-    ["pay-other", tariffs("month").length ? "Другой тариф или период" : "Оплата за другой период"],
     (a.status === "ok" || a.status === "soon") ? (upcoming ? ["cancel-freeze", "Отменить заморозку"] : ["freeze", "Заморозить абонемент"]) : null,
     ["clients", "Напоминания спортсмену / родителям"],
     ["edit", "Изменить данные"],
@@ -571,14 +538,10 @@ async function renderDetail(id) {
         <button class="remove" data-freeze="${f.id}" aria-label="Удалить заморозку">Удалить</button>
       </div>`).join("")}</div>` : ""}
 
-    ${a.visits.length ? `
-    <div class="section-title">Посещения <span class="count">${a.visits.length}${a.visits.length >= 30 ? "+" : ""}</span></div>
-    <div class="visit-days">${a.visits.map((d) => `<span>${fmtDate(d).slice(0, 5)}</span>`).join("")}</div>` : ""}
 
     <div class="section-title">История оплат</div>
     ${a.payments.length ? `<div class="list">${a.payments.map((p) => {
-      const sub = [p.kind === "month" && p.paid_on !== p.period_start ? `внесено ${fmtDate(p.paid_on)}` : null,
-        p.tariff ? esc(p.tariff) : (p.kind === "month" && p.visits ? visits(p.visits) : null)].filter(Boolean);
+      const sub = [p.kind === "month" && p.paid_on !== p.period_start ? `внесено ${fmtDate(p.paid_on)}` : null].filter(Boolean);
       return `
       <div class="line">
         <span class="grow">
@@ -623,19 +586,7 @@ async function renderDetail(id) {
   }
 
   const on = (key, fn) => { const el = app.querySelector(`[data-action=${key}]`); if (el) el.onclick = fn; };
-  on("pay-other", () => go("payForm", {
-    id, name: a.full_name, nextStart: a.next_period_start, lastAmount: a.last_amount,
-    tariffId: a.membership?.tariff_id ?? null,
-  }));
-  on("single", () => go("singleForm", { id, name: a.full_name }));
   on("clients", () => go("clients", { id }));
-  on("visit", async () => {
-    try {
-      await api("PUT", "/api/attendance", { athlete_id: id, present: !visitedToday });
-      haptic("selection");
-      await refresh();
-    } catch (e) { showError(e); }
-  });
   on("freeze", () => go("freezeForm", { id }));
   on("cancel-freeze", async () => {
     if (!await confirmDialog(`Отменить заморозку ${freezeRange(upcoming)}?`)) return;
@@ -706,6 +657,15 @@ async function renderAthleteForm(id) {
   const a = editing ? await api("GET", `/api/athletes/${id}`) : null;
   const today = todayIso();
   const defaultGroup = editing ? a.group_id : (typeof state.group === "number" ? state.group : null);
+  if (!editing && role() === "trainer" && !groups().length) {
+    app.innerHTML = `
+      ${backLink()}
+      <h1>Новый спортсмен</h1>
+      <div class="meta">У вас пока нет групп. Попросите владельца зала создать вашу группу — после подтверждения можно будет добавлять спортсменов.</div>`;
+    bindBack();
+    setMain("Попросить новую группу", () => replaceWith("groupForm"));
+    return;
+  }
   if (!editing) {
     state.me = await api("GET", "/api/me");  // актуальное число спортсменов для лимита
     const plan = state.me.gym.plan;
@@ -739,8 +699,6 @@ async function renderAthleteForm(id) {
       <div class="form">
         <label class="field"><span>Первая оплата</span>
           <input name="paid_on" type="date" min="2000-01-01" max="${today}" value="${today}"></label>
-        ${tariffs("month").length ? `<label class="field"><span>Тариф</span>
-          <select name="tariff_id">${tariffOptions("month", tariffs("month")[0].id)}</select></label>` : ""}
         <label class="field"><span>Сумма</span>
           <input name="amount" type="text" inputmode="decimal" placeholder="Не указана"></label>
       </div>
@@ -752,7 +710,6 @@ async function renderAthleteForm(id) {
   bindBack();
   const form = app.querySelector("form");
   if (!editing) form.full_name.focus();
-  if (form.tariff_id) bindTariffAmount(form, "month");
   bindForm(form, editing ? "Сохранить" : "Добавить", async () => {
     const body = {
       full_name: form.full_name.value,
@@ -762,7 +719,6 @@ async function renderAthleteForm(id) {
     if (!editing) {
       body.paid_on = form.paid_on.value || null;
       body.amount = form.amount.value || null;
-      body.tariff_id = form.tariff_id?.value ? Number(form.tariff_id.value) : null;
     }
     if (editing) {
       await api("PUT", `/api/athletes/${id}`, body);
@@ -774,153 +730,6 @@ async function renderAthleteForm(id) {
       replaceWith("detail", { id: res.id });
     }
     haptic("success");
-  });
-}
-
-// ---------- экран: оплата с выбором периода ----------
-async function renderPayForm(id) {
-  const { name, nextStart, lastAmount, tariffId } = currentParams();
-  const maxStart = addMonths(todayIso(), 12);
-
-  app.innerHTML = `
-    ${backLink()}
-    <h1>Оплата</h1>
-    <div class="meta">${esc(name)}</div>
-    <form novalidate>
-      <div class="form">
-        <label class="field"><span>Месяц начинается с</span>
-          <input name="period_start" type="date" min="2000-01-01" max="${maxStart}" value="${nextStart}" required></label>
-        ${tariffs("month").length ? `<label class="field"><span>Тариф</span>
-          <select name="tariff_id">${tariffOptions("month", tariffId)}</select></label>` : ""}
-        <label class="field"><span>Сумма</span>
-          <input name="amount" type="text" inputmode="decimal" placeholder="Не указана" value="${lastAmount ?? ""}"></label>
-      </div>
-      <div class="hint" id="until"></div>
-      ${formTail}
-    </form>
-  `;
-
-  bindBack();
-  const form = app.querySelector("form");
-  const until = document.getElementById("until");
-  const updateUntil = () => {
-    until.textContent = form.period_start.value
-      ? `Будет оплачено до ${fmtDate(addMonths(form.period_start.value, 1))}. Меняйте дату, если спортсмен вернулся после перерыва.`
-      : "";
-  };
-  form.period_start.oninput = updateUntil;
-  updateUntil();
-  if (form.tariff_id) bindTariffAmount(form, "month");
-
-  bindForm(form, "Сохранить оплату", async () => {
-    await api("POST", `/api/athletes/${id}/payments`, {
-      period_start: form.period_start.value,
-      amount: form.amount.value || null,
-      tariff_id: form.tariff_id?.value ? Number(form.tariff_id.value) : null,
-    });
-    state.list = null;
-    haptic("success");
-    back();
-    toast("Оплата сохранена");
-  });
-}
-
-// Выбор тарифа подставляет его цену в поле «Сумма»
-function bindTariffAmount(form, kind) {
-  form.tariff_id.onchange = () => {
-    const t = tariffs(kind).find((x) => x.id === Number(form.tariff_id.value));
-    if (t && t.price != null) form.amount.value = t.price;
-  };
-  if (!form.amount.value) form.tariff_id.onchange();
-}
-
-// ---------- экран: разовое занятие ----------
-async function renderSingleForm(id) {
-  const { name } = currentParams();
-  const singles = tariffs("single");
-  app.innerHTML = `
-    ${backLink()}
-    <h1>Разовое занятие</h1>
-    <div class="meta">${esc(name)} · сегодня</div>
-    <form novalidate>
-      <div class="form">
-        ${singles.length ? `<label class="field"><span>Тариф</span>
-          <select name="tariff_id">${tariffOptions("single", singles[0].id)}</select></label>` : ""}
-        <label class="field"><span>Сумма</span>
-          <input name="amount" type="text" inputmode="decimal" placeholder="Не указана"></label>
-      </div>
-      <div class="hint">Оплата за одно занятие: абонемент не продлевается, посещение отмечается сегодня.</div>
-      ${formTail}
-    </form>
-  `;
-  bindBack();
-  const form = app.querySelector("form");
-  if (form.tariff_id) bindTariffAmount(form, "single");
-  bindForm(form, "Оплатил занятие", async () => {
-    await api("POST", `/api/athletes/${id}/single`, {
-      amount: form.amount.value || null,
-      tariff_id: form.tariff_id?.value ? Number(form.tariff_id.value) : null,
-    });
-    state.list = null;
-    haptic("success");
-    back();
-    toast("Разовое занятие отмечено");
-  });
-}
-
-// ---------- экран: посещения ----------
-async function renderAttendance() {
-  const params = currentParams();
-  const today = todayIso();
-  const day = params.day || today;
-  const present = new Set(day === today
-    ? state.list.present
-    : (await api("GET", `/api/attendance?day=${day}`)).present);
-  const list = athletesInGroup().slice().sort(byName);
-  const groupLabel = state.group === "all" ? "все группы"
-    : state.group === "none" ? "без группы" : groups().find((g) => g.id === state.group)?.name || "";
-  const counter = () => list.filter((a) => present.has(a.id)).length;
-
-  app.innerHTML = `
-    ${backLink()}
-    <h1>Посещения</h1>
-    <div class="meta">${esc(groupLabel)} · отмечено <b id="present-count">${counter()}</b> из ${list.length}</div>
-    <div class="form">
-      <label class="field"><span>Дата</span>
-        <input name="day" type="date" min="${addDays(today, -60)}" max="${today}" value="${day}"></label>
-    </div>
-    ${list.length ? `<div class="list">${list.map((a) => `
-      <button type="button" class="choice multi ${present.has(a.id) ? "active" : ""}" data-id="${a.id}">
-        <span class="grow">${esc(a.full_name)}
-          <div class="sub st-${a.status}">${statusText(a)}</div></span>
-      </button>`).join("")}</div>` : `<div class="empty">В этой группе никого нет</div>`}
-    <div class="hint" style="margin-top:12px">Нажмите на спортсмена, чтобы отметить или снять отметку — сохраняется сразу. Группа берётся из вкладки на главном экране.</div>
-  `;
-  bindBack();
-  app.querySelector("[name=day]").onchange = (ev) => {
-    if (ev.target.value) { params.day = ev.target.value; render(); }
-  };
-  app.querySelectorAll("[data-id]").forEach((el) => {
-    el.onclick = async () => {
-      const id = Number(el.dataset.id);
-      const on = !present.has(id);
-      // Сразу меняем вид, при ошибке возвращаем
-      const apply = (value) => {
-        if (value) present.add(id); else present.delete(id);
-        el.classList.toggle("active", value);
-        document.getElementById("present-count").textContent = counter();
-      };
-      apply(on);
-      haptic("selection");
-      try {
-        await api("PUT", "/api/attendance", { athlete_id: id, present: on, day });
-        state.list = null;  // счётчики занятий в списке поменялись
-        await loadList();
-      } catch (e) {
-        apply(!on);
-        showError(e);
-      }
-    };
   });
 }
 
@@ -972,84 +781,6 @@ async function renderClients(id) {
       } catch (e) { showError(e); }
     };
   });
-}
-
-// ---------- экран: тарифы ----------
-async function renderTariffs() {
-  const list = await api("GET", "/api/tariffs");
-  if (state.list) state.list.tariffs = list;
-  app.innerHTML = `
-    ${backLink()}
-    <h1>Тарифы</h1>
-    <div class="meta">Подставляются при оплате вместе с ценой</div>
-    ${list.length ? `<div class="list">${list.map((t) => `
-      <button class="row" data-id="${t.id}">
-        <span class="row-main">
-          <span class="row-name">${esc(t.name)}</span>
-          <span class="row-sub">${t.kind === "single" ? "Разовое занятие"
-            : t.visits ? `Месяц, ${visits(t.visits)}` : "Месяц без ограничений"}${t.price != null ? ` · ${fmtMoney(t.price)}` : ""}</span>
-        </span>
-      </button>`).join("")}</div>`
-      : `<div class="empty">Тарифов пока нет. Например: «8 занятий — 2500», «Безлимит — 3500», «Разовое — 500».</div>`}
-  `;
-  bindBack();
-  app.querySelectorAll("[data-id]").forEach((el) => {
-    el.onclick = () => go("tariffForm", { tariff: list.find((t) => t.id === Number(el.dataset.id)) });
-  });
-  setMain("Добавить тариф", () => go("tariffForm", {}));
-}
-
-async function renderTariffForm() {
-  const t = currentParams().tariff;
-  app.innerHTML = `
-    ${backLink()}
-    <h1>${t ? "Тариф" : "Новый тариф"}</h1>
-    <form novalidate>
-      <div class="form">
-        <label class="field"><span>Название</span>
-          <input name="name" maxlength="60" autocomplete="off" required value="${esc(t?.name)}" placeholder="Например, 8 занятий"></label>
-        <label class="field"><span>Вид</span>
-          <select name="kind">
-            <option value="month" ${t?.kind !== "single" ? "selected" : ""}>Абонемент на месяц</option>
-            <option value="single" ${t?.kind === "single" ? "selected" : ""}>Разовое занятие</option>
-          </select></label>
-        <label class="field" id="visits-field"><span>Занятий</span>
-          <input name="visits" type="number" min="1" max="100" inputmode="numeric" placeholder="Без ограничений" value="${t?.visits ?? ""}"></label>
-        <label class="field"><span>Цена</span>
-          <input name="price" type="text" inputmode="decimal" placeholder="Не указана" value="${t?.price ?? ""}"></label>
-      </div>
-      <div class="hint" id="kind-hint"></div>
-      ${formTail}
-    </form>
-    ${t ? `<div class="list danger-zone"><button class="action danger" data-action="delete">Удалить тариф</button></div>` : ""}
-  `;
-  bindBack();
-  const form = app.querySelector("form");
-  const update = () => {
-    const single = form.kind.value === "single";
-    document.getElementById("visits-field").hidden = single;
-    document.getElementById("kind-hint").textContent = single
-      ? "Оплата за одно занятие, абонемент не продлевает."
-      : "Абонемент на календарный месяц. Если указать число занятий, он закончится раньше — когда все занятия будут отмечены.";
-  };
-  form.kind.onchange = update;
-  update();
-  bindForm(form, "Сохранить", async () => {
-    const body = {
-      name: form.name.value, kind: form.kind.value,
-      visits: form.visits.value || null, price: form.price.value || null,
-    };
-    await api(t ? "PUT" : "POST", t ? `/api/tariffs/${t.id}` : "/api/tariffs", body);
-    state.list = null;
-    haptic("success");
-    back();
-  });
-  const del = app.querySelector("[data-action=delete]");
-  if (del) del.onclick = async () => {
-    if (!await confirmDialog(`Удалить тариф «${t.name}»? Старые оплаты сохранятся.`)) return;
-    try { await api("DELETE", `/api/tariffs/${t.id}`); state.list = null; haptic("success"); back(); }
-    catch (e) { showError(e); }
-  };
 }
 
 // ---------- экран: заморозка ----------
@@ -1117,8 +848,14 @@ async function renderFreezeForm(id) {
 // ---------- экран: создание зала ----------
 async function renderOnboarding() {
   if (!state.me.can_create_gym) {
-    app.innerHTML = `<div class="empty">Регистрация новых залов пока закрыта. Напишите владельцу бота.<br>
-      Ваш Telegram ID: ${state.me.user.id}</div>`;
+    app.innerHTML = `
+      <h1>Нет доступа</h1>
+      <div class="meta">Приложение работает только по приглашению.</div>
+      <div class="list info">
+        <div class="info-row"><span class="key">Ваш Telegram ID</span><span class="val"><b>${state.me.user.id}</b></span></div>
+      </div>
+      <div class="hint">Отправьте этот номер владельцу зала — он добавит вас в «Настройки → Тренеры и сотрудники».
+        Или попросите у него ссылку-приглашение.</div>`;
     return;
   }
   app.innerHTML = `
@@ -1244,9 +981,8 @@ async function renderSettings() {
   const owner = isOwner();
   const chosen = new Set(gym.reminder_days);
   const links = [
-    canManage() ? ["groups", "Группы", groups().length] : null,
-    canManage() ? ["tariffs", "Тарифы", tariffs().length || ""] : null,
-    owner ? ["staff", "Сотрудники", ""] : null,
+    ["groups", role() === "trainer" ? "Мои группы" : "Группы", groups().length],
+    owner ? ["staff", "Тренеры и сотрудники", ""] : null,
     owner ? ["audit", "Журнал действий", ""] : null,
     owner ? ["export", "Выгрузить в Excel", "в чат с ботом"] : null,
     owner && gym.plan.kind !== "unlimited" ? ["plan", "Подписка", planHint(gym.plan)] : null,
@@ -1266,8 +1002,6 @@ async function renderSettings() {
       <div class="form">
         <label class="field"><span>Название</span>
           <input name="name" maxlength="80" autocomplete="off" required value="${esc(gym.name)}"></label>
-        <label class="field"><span>Валюта</span>
-          <input name="currency" maxlength="10" autocomplete="off" required value="${esc(gym.currency)}"></label>
       </div>
       <div class="section-title">Напоминания о должниках</div>
       <div class="form">
@@ -1299,7 +1033,6 @@ async function renderSettings() {
   on("groups", "groups");
   on("staff", "staff");
   on("audit", "audit");
-  on("tariffs", "tariffs");
   on("plan", "plan");
   on("delete-gym", "deleteGym");
   app.querySelector("[data-action=privacy]").onclick = (ev) => { ev.preventDefault(); openPrivacy(); };
@@ -1328,7 +1061,6 @@ async function renderSettings() {
   bindForm(form, "Сохранить", async () => {
     await api("PUT", "/api/gym", {
       name: form.name.value,
-      currency: form.currency.value,
       reminder_time: form.reminder_time.value,
       reminder_days: [...chosen],
       client_reminders: clientReminders,
@@ -1346,19 +1078,74 @@ function roleLine(roleKey, groupIds) {
   return ROLE_NAMES[roleKey] + (roleKey === "trainer" ? ` · ${esc(groupNames(groupIds))}` : "");
 }
 
+// ---------- заявки тренеров на группы ----------
+function pendingHtml(list) {
+  if (!list.length) return "";
+  const trainer = role() === "trainer";
+  return `
+    <div class="section-title">${trainer ? "Ждут подтверждения" : "Заявки тренеров на группы"} <span class="count">${list.length}</span></div>
+    <div class="list">${list.map((g) => `
+      <div class="line">
+        <span class="grow">${esc(g.name)}${trainer ? "" : `<div class="sub">просит ${esc(g.trainer)}</div>`}</span>
+        ${isOwner() ? `<button class="remove ok" data-approve="${g.id}">Подтвердить</button>` : ""}
+        <button class="remove" data-reject="${g.id}" data-name="${esc(g.name)}">${trainer ? "Отозвать" : "Отклонить"}</button>
+      </div>`).join("")}</div>`;
+}
+
+function bindPending() {
+  app.querySelectorAll("[data-approve]").forEach((el) => {
+    el.onclick = async () => {
+      try {
+        await api("POST", `/api/groups/${el.dataset.approve}/approve`);
+        haptic("success");
+        state.list = null;
+        toast("Группа подтверждена и закреплена за тренером");
+        await render();
+      } catch (e) { showError(e); }
+    };
+  });
+  app.querySelectorAll("[data-reject]").forEach((el) => {
+    el.onclick = async () => {
+      const text = role() === "trainer" ? `Отозвать заявку на группу «${el.dataset.name}»?`
+        : `Отклонить заявку на группу «${el.dataset.name}»?`;
+      if (!await confirmDialog(text)) return;
+      try {
+        await api("DELETE", `/api/groups/${el.dataset.reject}`);
+        haptic("success");
+        await render();
+      } catch (e) { showError(e); }
+    };
+  });
+}
+
+// ---------- экран: тренеры и сотрудники ----------
+function staffRows(list) {
+  return `<div class="list">${list.map((m) => `
+    <button class="row" data-user="${m.user_id}">
+      <span class="row-main">
+        <span class="row-name">${esc(m.name)}${m.me ? " (вы)" : ""}</span>
+        <span class="row-sub">${m.role === "trainer"
+          ? (m.group_ids.length ? esc(groupNames(m.group_ids)) : "групп пока нет")
+          : ROLE_NAMES[m.role]}</span>
+      </span>
+    </button>`).join("")}</div>`;
+}
+
 async function renderStaff() {
-  const data = await api("GET", "/api/staff");
+  const [data, pending] = await Promise.all([api("GET", "/api/staff"), api("GET", "/api/groups/pending")]);
+  const trainers = data.staff.filter((m) => m.role === "trainer");
+  const others = data.staff.filter((m) => m.role !== "trainer");
   app.innerHTML = `
     ${backLink()}
-    <h1>Сотрудники</h1>
-    <div class="meta">Нажмите на сотрудника, чтобы изменить роль или удалить из зала.</div>
-    <div class="list">${data.staff.map((m) => `
-      <button class="row" data-user="${m.user_id}">
-        <span class="row-main">
-          <span class="row-name">${esc(m.name)}${m.me ? " (вы)" : ""}</span>
-          <span class="row-sub">${roleLine(m.role, m.group_ids)}</span>
-        </span>
-      </button>`).join("")}
+    <h1>Тренеры и сотрудники</h1>
+    <div class="meta">Тренер видит только своих спортсменов. Нажмите на человека, чтобы изменить группы, имя или удалить.</div>
+    ${pendingHtml(pending)}
+    <div class="section-title">Тренеры <span class="count">${trainers.length}</span></div>
+    ${trainers.length ? staffRows(trainers) : `<div class="list"><div class="line hint-line">Тренеров пока нет</div></div>`}
+    <div class="section-title">Владелец и администраторы</div>
+    ${staffRows(others)}
+    <div class="list" style="margin-top:12px">
+      <button class="action" data-action="add-by-id">Добавить по Telegram ID</button>
     </div>
     ${data.invites.length ? `
     <div class="section-title">Неиспользованные приглашения</div>
@@ -1369,13 +1156,15 @@ async function renderStaff() {
         <button class="remove" data-share="${esc(i.link)}">Отправить</button>
         <button class="remove" data-revoke="${esc(i.token)}">Отозвать</button>
       </div>`).join("")}</div>` : ""}
-    <div class="hint" style="margin-top:12px">Пригласите администратора или тренера: бот создаст ссылку, отправьте её сотруднику в Telegram.</div>
+    <div class="hint" style="margin-top:12px">В бот попадают только те, кого вы добавили по ID или пригласили по ссылке.</div>
   `;
   bindBack();
+  bindPending();
   app.querySelectorAll("[data-user]").forEach((el) => {
     const m = data.staff.find((x) => x.user_id === Number(el.dataset.user));
     el.onclick = () => go("staffForm", { member: m });
   });
+  app.querySelector("[data-action=add-by-id]").onclick = () => go("staffAdd");
   app.querySelectorAll("[data-share]").forEach((el) => { el.onclick = () => shareInvite(el.dataset.share); });
   app.querySelectorAll("[data-revoke]").forEach((el) => {
     el.onclick = async () => {
@@ -1384,7 +1173,39 @@ async function renderStaff() {
       catch (e) { showError(e); }
     };
   });
-  setMain("Пригласить сотрудника", () => go("inviteForm"));
+  setMain("Пригласить по ссылке", () => go("inviteForm"));
+}
+
+// ---------- экран: добавить сотрудника по Telegram ID ----------
+async function renderStaffAdd() {
+  app.innerHTML = `
+    ${backLink()}
+    <h1>Добавить по ID</h1>
+    <div class="meta">Создайте кабинет тренера заранее — он сразу попадёт в зал, когда откроет бота.</div>
+    <form novalidate>
+      <div class="form">
+        <label class="field"><span>Telegram ID</span>
+          <input name="user_id" inputmode="numeric" autocomplete="off" placeholder="Например, 123456789" required></label>
+        <label class="field"><span>Имя</span>
+          <input name="name" maxlength="100" autocomplete="off" placeholder="Например, Тренер Азамат" required></label>
+      </div>
+      <div class="hint">Свой ID человек увидит, если откроет бота и нажмёт «Старт».</div>
+      ${roleFields(["trainer", "admin"], "trainer", [])}
+      ${formTail}
+    </form>
+  `;
+  bindBack();
+  const form = app.querySelector("form");
+  form.user_id.focus();
+  const st = bindRoleFields("trainer", []);
+  bindForm(form, "Добавить", async () => {
+    await api("POST", "/api/staff", {
+      user_id: form.user_id.value.trim(), name: form.name.value, role: st.role, group_ids: [...st.groups],
+    });
+    haptic("success");
+    back();
+    toast("Сотрудник добавлен");
+  });
 }
 
 // Выбор роли и групп тренера — общий для приглашения и карточки сотрудника
@@ -1403,7 +1224,7 @@ function roleFields(roles, current, groupIds) {
         <button type="button" class="choice multi ${selected.has(g.id) ? "active" : ""}" data-gid="${g.id}">
           <span class="grow">${esc(g.name)}</span>
         </button>`).join("")}</div>`
-        : `<div class="hint">Сначала создайте группы в «Настройки → Группы».</div>`}
+        : `<div class="hint">Групп пока нет. Тренер сможет сам попросить создать свою группу — вы её подтвердите.</div>`}
     </div>`;
 }
 
@@ -1474,8 +1295,12 @@ async function renderStaffForm() {
   app.innerHTML = `
     ${backLink()}
     <h1>${esc(m.name)}</h1>
-    <div class="meta">${m.me ? "Это вы" : "Сотрудник"}</div>
+    <div class="meta">${m.me ? "Это вы" : `Telegram ID ${m.user_id}`}</div>
     <form novalidate>
+      <div class="form">
+        <label class="field"><span>Имя</span>
+          <input name="name" maxlength="100" autocomplete="off" value="${esc(m.name)}"></label>
+      </div>
       ${roleFields(["owner", "admin", "trainer"], m.role, m.group_ids)}
       ${formTail}
     </form>
@@ -1486,7 +1311,8 @@ async function renderStaffForm() {
   bindBack();
   const st = bindRoleFields(m.role, m.group_ids);
   bindForm(app.querySelector("form"), "Сохранить", async () => {
-    await api("PUT", `/api/staff/${m.user_id}`, { role: st.role, group_ids: [...st.groups] });
+    const form = app.querySelector("form");
+    await api("PUT", `/api/staff/${m.user_id}`, { role: st.role, group_ids: [...st.groups], name: form.name.value });
     haptic("success");
     if (m.me) { state.me = await api("GET", "/api/me"); state.list = null; }
     back();
@@ -1523,24 +1349,33 @@ async function renderAudit() {
 // ---------- экран: группы ----------
 async function renderGroups() {
   const list = groups();
+  const pending = await api("GET", "/api/groups/pending");
+  const trainer = role() === "trainer";
   app.innerHTML = `
     ${backLink()}
-    <h1>Группы</h1>
-    <div class="meta">Нажмите на группу, чтобы переименовать или удалить её.</div>
+    <h1>${trainer ? "Мои группы" : "Группы"}</h1>
+    <div class="meta">${trainer
+      ? "Новую группу создаёт владелец зала — отправьте ему заявку."
+      : "Нажмите на группу, чтобы переименовать или удалить её."}</div>
+    ${pendingHtml(pending)}
+    ${pending.length ? `<div class="section-title">${trainer ? "Мои группы" : "Все группы"}</div>` : ""}
     ${list.length ? `<div class="list">${list.map((g) => `
-      <button class="row" data-id="${g.id}">
+      <${trainer ? "div" : "button"} class="row" data-id="${g.id}">
         <span class="row-main">
           <span class="row-name">${esc(g.name)}</span>
           <span class="row-sub">${people(g.athletes)}</span>
         </span>
-      </button>`).join("")}</div>`
-      : `<div class="empty">Групп пока нет. Например, «Вечерняя» и «Детская».</div>`}
+      </${trainer ? "div" : "button"}>`).join("")}</div>`
+      : `<div class="empty">${trainer ? "У вас пока нет групп." : "Групп пока нет. Например, «Вечерняя» и «Детская»."}</div>`}
   `;
   bindBack();
-  app.querySelectorAll(".row").forEach((el) => {
-    el.onclick = () => go("groupForm", { id: Number(el.dataset.id) });
-  });
-  setMain("Новая группа", () => go("groupForm"));
+  bindPending();
+  if (!trainer) {
+    app.querySelectorAll(".row").forEach((el) => {
+      el.onclick = () => go("groupForm", { id: Number(el.dataset.id) });
+    });
+  }
+  setMain(trainer ? "Попросить новую группу" : "Новая группа", () => go("groupForm"));
 }
 
 async function renderGroupForm(id) {
@@ -1551,7 +1386,8 @@ async function renderGroupForm(id) {
   app.innerHTML = `
     ${backLink()}
     <h1>${editing ? "Группа" : "Новая группа"}</h1>
-    <div class="meta">${editing ? people(g.athletes) : ""}</div>
+    <div class="meta">${editing ? people(g.athletes)
+      : role() === "trainer" ? "Группа появится после подтверждения владельцем зала и сразу станет вашей." : ""}</div>
     <form novalidate>
       <div class="form">
         <label class="field"><span>Название</span>
@@ -1564,12 +1400,14 @@ async function renderGroupForm(id) {
   bindBack();
   const form = app.querySelector("form");
   if (!editing) form.name.focus();
-  bindForm(form, editing ? "Сохранить" : "Создать", async () => {
+  bindForm(form, editing ? "Сохранить" : role() === "trainer" ? "Отправить на подтверждение" : "Создать", async () => {
+    let pending = false;
     if (editing) await api("PUT", `/api/groups/${id}`, { name: form.name.value });
-    else await api("POST", "/api/groups", { name: form.name.value });
+    else pending = (await api("POST", "/api/groups", { name: form.name.value })).pending;
     state.list = null;
     haptic("success");
     back();
+    if (pending) toast("Заявка отправлена владельцу на подтверждение");
   });
   if (editing) {
     app.querySelector("[data-action=delete]").onclick = async () => {

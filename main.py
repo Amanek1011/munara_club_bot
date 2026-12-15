@@ -116,12 +116,8 @@ async def client_status_text(user_id: int) -> str:
             text = f"абонемент заморожен, оплачено до {service.fmt_date(st.paid_until)}"
         elif st.code == "overdue":
             text = f"абонемент закончился {service.fmt_date(st.paid_until)}"
-        elif st.code == "used":
-            text = "занятия по абонементу закончились"
         else:
             text = f"оплачено до {service.fmt_date(st.paid_until)}"
-        if st.visits_left is not None and st.code in ("ok", "soon"):
-            text += f", осталось занятий: {st.visits_left}"
         lines.append(f"• {a['full_name']} ({c['gym_name']}): {text}")
     return "\n".join(lines)
 
@@ -155,9 +151,13 @@ async def start(message: Message) -> None:
             reply_markup=app_keyboard("Создать зал"),
         )
     else:
+        # Доступ только по приглашению: ссылкой или по ID, который владелец зала добавил сам
         await message.answer(
-            "Регистрация новых залов пока закрыта. Напишите владельцу бота.\n"
-            f"Ваш Telegram ID: {message.from_user.id}"
+            "Этот бот работает только по приглашению.\n\n"
+            f"Ваш Telegram ID: <code>{message.from_user.id}</code>\n"
+            "Отправьте его владельцу зала — он добавит вас в «Настройки → Сотрудники», "
+            "или попросите у него ссылку-приглашение.",
+            parse_mode="HTML",
         )
 
 
@@ -411,6 +411,16 @@ async def send_plan_notice(gym, today) -> None:
             log.warning("Не удалось уведомить владельца %s: %s", owner_id, e)
 
 
+async def notify_users(user_ids, text: str) -> None:
+    """Сообщения из мини-приложения (заявки на группы и т. п.). Если человек ещё не запускал
+    бота, Telegram не даст ему написать — это не ошибка."""
+    for user_id in user_ids:
+        try:
+            await bot.send_message(user_id, text, reply_markup=app_keyboard())
+        except TelegramAPIError as e:
+            log.info("Не удалось написать %s: %s", user_id, e)
+
+
 async def send_file(user_id: int, data: bytes, filename: str, caption: str) -> None:
     await bot.send_document(user_id, BufferedInputFile(data, filename=filename), caption=caption)
 
@@ -490,7 +500,7 @@ async def main() -> None:
 
     bot_info = await bot.get_me()
     app = create_app(db, on_gym_created=notify_gym_created, bot_username=bot_info.username, send_file=send_file,
-                     create_invoice=create_invoice if config.free_athletes > 0 else None)
+                     create_invoice=create_invoice if config.free_athletes > 0 else None, notify=notify_users)
     if config.use_webhook:
         SimpleRequestHandler(dispatcher=dp, bot=bot, secret_token=webhook_secret()).register(
             app, path=WEBHOOK_PATH

@@ -97,6 +97,9 @@ ALTER TABLE groups ADD COLUMN IF NOT EXISTS gym_id INTEGER REFERENCES gyms(id) O
 -- Название группы уникально внутри зала (раньше было уникально глобально)
 DROP INDEX IF EXISTS groups_name_uq;
 CREATE UNIQUE INDEX IF NOT EXISTS groups_gym_name_uq ON groups (gym_id, lower(group_name));
+-- Группы, созданные тренером, ждут подтверждения владельца (status 'pending')
+ALTER TABLE groups ADD COLUMN IF NOT EXISTS status VARCHAR(10) NOT NULL DEFAULT 'active';
+ALTER TABLE groups ADD COLUMN IF NOT EXISTS requested_by BIGINT;
 
 CREATE TABLE IF NOT EXISTS athletes (
     id           SERIAL PRIMARY KEY,
@@ -138,6 +141,8 @@ CREATE TABLE IF NOT EXISTS freezes (
 );
 CREATE INDEX IF NOT EXISTS freezes_athlete_idx ON freezes (athlete_id, start_date);
 
+-- Тарифы, число занятий и посещения больше не используются: таблицы и столбцы оставлены,
+-- чтобы не потерять уже внесённые данные.
 -- Тарифы зала: абонемент на месяц (с ограничением занятий или без) или разовое занятие
 CREATE TABLE IF NOT EXISTS tariffs (
     id         SERIAL PRIMARY KEY,
@@ -231,10 +236,6 @@ SET last_payment = (SELECT MAX(period_start) FROM payments p WHERE p.athlete_id 
 
 ATHLETE_COLUMNS = """
     a.id, a.full_name, a.birth_date, a.last_payment, a.group_id, g.group_name,
-    -- Лимит занятий текущего абонемента и сколько уже использовано с его начала
-    (SELECT p.visits FROM payments p WHERE p.athlete_id = a.id AND p.kind = 'month'
-     ORDER BY p.period_start DESC, p.id DESC LIMIT 1) AS visit_limit,
-    (SELECT COUNT(*) FROM attendance t WHERE t.athlete_id = a.id AND t.day >= a.last_payment) AS visits_used,
     (SELECT COUNT(*) FROM clients c WHERE c.athlete_id = a.id) AS clients
     FROM athletes a LEFT JOIN groups g ON g.group_id = a.group_id
 """
@@ -374,7 +375,19 @@ class Database:
                 return "last_owner"
         return None
 
-    async def update_staff(self, gym_id: int, user_id: int, role: str, group_ids: list[int]) -> str:
+    async def add_staff(self, gym_id: int, user_id: int, role: str, group_ids: list[int], name: str,
+                        added_by: int) -> str:
+        """Владелец заранее добавляет сотрудника по Telegram ID: 'ok' | 'member' (уже работает в зале)."""
+        async with self.pool.acquire() as conn, conn.transaction():
+            added = await conn.fetchval(
+                """INSERT INTO staff (user_id, gym_id, role, group_ids, name) VALUES ($1, $2, $3, $4, $5)
+                   ON CONFLICT (user_id) DO NOTHING RETURNING user_id""",
+                user_id, gym_id, role, group_ids if role == "trainer" else [], name,
+            )
+            return "ok" if added is not None else "member"
+
+    async def update_staff(self, gym_id: int, user_id: int, role: str, group_ids: list[int],
+                           name: str | None = None) -> str:
         """'ok' | 'not_found' | 'last_owner' (нельзя разжаловать единственного владельца)."""
         async with self.pool.acquire() as conn, conn.transaction():
             await conn.execute("SELECT 1 FROM gyms WHERE id = $1 FOR UPDATE", gym_id)  # по очереди
@@ -382,8 +395,9 @@ class Database:
             if problem:
                 return problem
             await conn.execute(
-                "UPDATE staff SET role = $3, group_ids = $4 WHERE gym_id = $1 AND user_id = $2",
-                gym_id, user_id, role, group_ids if role == "trainer" else [],
+                """UPDATE staff SET role = $3, group_ids = $4, name = COALESCE($5, name)
+                   WHERE gym_id = $1 AND user_id = $2""",
+                gym_id, user_id, role, group_ids if role == "trainer" else [], name,
             )
             return "ok"
 
@@ -521,27 +535,64 @@ class Database:
 
     # ---------- группы ----------
     async def list_groups(self, gym_id: int) -> list[asyncpg.Record]:
+        """Подтверждённые группы зала."""
         return await self.pool.fetch(
             """SELECT g.group_id AS id, g.group_name AS name, COUNT(a.id) AS athletes
                FROM groups g LEFT JOIN athletes a ON a.group_id = g.group_id
-               WHERE g.gym_id = $1
+               WHERE g.gym_id = $1 AND g.status = 'active'
                GROUP BY g.group_id ORDER BY lower(g.group_name)""",
             gym_id,
         )
 
+    async def list_pending_groups(self, gym_id: int, requested_by: int | None = None) -> list[asyncpg.Record]:
+        """Группы, которые тренеры попросили создать (ждут подтверждения владельца)."""
+        return await self.pool.fetch(
+            """SELECT g.group_id AS id, g.group_name AS name, g.requested_by, s.name AS trainer_name
+               FROM groups g LEFT JOIN staff s ON s.user_id = g.requested_by
+               WHERE g.gym_id = $1 AND g.status = 'pending' AND ($2::bigint IS NULL OR g.requested_by = $2)
+               ORDER BY g.created_at""",
+            gym_id, requested_by,
+        )
+
     async def group_exists(self, gym_id: int, group_id: int) -> bool:
         return bool(await self.pool.fetchval(
-            "SELECT 1 FROM groups WHERE group_id = $1 AND gym_id = $2", group_id, gym_id
+            "SELECT 1 FROM groups WHERE group_id = $1 AND gym_id = $2 AND status = 'active'", group_id, gym_id
         ))
 
-    async def add_group(self, gym_id: int, name: str) -> int | None:
-        """None — группа с таким названием уже есть."""
+    async def add_group(self, gym_id: int, name: str, requested_by: int | None = None) -> int | None:
+        """None — группа с таким названием уже есть. requested_by — тренер: группа ждёт подтверждения."""
         try:
             return await self.pool.fetchval(
-                "INSERT INTO groups (gym_id, group_name) VALUES ($1, $2) RETURNING group_id", gym_id, name
+                """INSERT INTO groups (gym_id, group_name, status, requested_by) VALUES ($1, $2, $3, $4)
+                   RETURNING group_id""",
+                gym_id, name, "pending" if requested_by else "active", requested_by,
             )
         except asyncpg.UniqueViolationError:
             return None
+
+    async def approve_group(self, gym_id: int, group_id: int) -> asyncpg.Record | None:
+        """Подтверждает группу тренера и сразу закрепляет её за ним. None — такой заявки нет."""
+        async with self.pool.acquire() as conn, conn.transaction():
+            row = await conn.fetchrow(
+                """UPDATE groups SET status = 'active' WHERE group_id = $1 AND gym_id = $2 AND status = 'pending'
+                   RETURNING group_id AS id, group_name AS name, requested_by""",
+                group_id, gym_id,
+            )
+            if row is None:
+                return None
+            await conn.execute(
+                """UPDATE staff SET group_ids = array_append(group_ids, $3)
+                   WHERE gym_id = $1 AND user_id = $2 AND role = 'trainer' AND NOT ($3 = ANY(group_ids))""",
+                gym_id, row["requested_by"], group_id,
+            )
+            return row
+
+    async def get_group(self, gym_id: int, group_id: int) -> asyncpg.Record | None:
+        return await self.pool.fetchrow(
+            """SELECT group_id AS id, group_name AS name, status, requested_by FROM groups
+               WHERE group_id = $1 AND gym_id = $2""",
+            group_id, gym_id,
+        )
 
     async def rename_group(self, gym_id: int, group_id: int, name: str) -> bool | None:
         """True — переименовано, False — группы нет, None — название занято."""
@@ -617,8 +668,6 @@ class Database:
         group_id: int | None,
         paid_on: date | None,
         amount: Decimal | None,
-        visits: int | None = None,
-        tariff_id: int | None = None,
     ) -> int:
         async with self.pool.acquire() as conn, conn.transaction():
             athlete_id = await conn.fetchval(
@@ -628,9 +677,9 @@ class Database:
             )
             if paid_on is not None:
                 await conn.execute(
-                    """INSERT INTO payments (athlete_id, paid_on, period_start, amount, visits, tariff_id)
-                       VALUES ($1, $2, $2, $3, $4, $5)""",
-                    athlete_id, paid_on, amount, visits, tariff_id,
+                    """INSERT INTO payments (athlete_id, paid_on, period_start, amount)
+                       VALUES ($1, $2, $2, $3)""",
+                    athlete_id, paid_on, amount,
                 )
                 await self._sync_last_payment(conn, athlete_id)
         return athlete_id
@@ -655,9 +704,8 @@ class Database:
     # ---------- оплаты ----------
     async def list_payments(self, gym_id: int, athlete_id: int, limit: int = 100) -> list[asyncpg.Record]:
         return await self.pool.fetch(
-            """SELECT p.id, p.paid_on, p.period_start, p.amount, p.kind, p.visits, t.name AS tariff_name
+            """SELECT p.id, p.paid_on, p.period_start, p.amount, p.kind
                FROM payments p JOIN athletes a ON a.id = p.athlete_id
-               LEFT JOIN tariffs t ON t.id = p.tariff_id
                WHERE p.athlete_id = $1 AND a.gym_id = $2
                ORDER BY p.period_start DESC, p.id DESC LIMIT $3""",
             athlete_id, gym_id, limit,
@@ -665,7 +713,6 @@ class Database:
 
     async def add_payment(
         self, gym_id: int, athlete_id: int, paid_on: date, period_start: date, amount: Decimal | None,
-        visits: int | None = None, tariff_id: int | None = None,
     ) -> int | None:
         """Оплата за период с period_start. Возвращает id оплаты или None, если спортсмена нет."""
         async with self.pool.acquire() as conn, conn.transaction():
@@ -673,37 +720,19 @@ class Database:
             if await self._lock_athlete(conn, gym_id, athlete_id) is None:
                 return None
             payment_id = await conn.fetchval(
-                """INSERT INTO payments (athlete_id, paid_on, period_start, amount, visits, tariff_id)
-                   VALUES ($1, $2, $3, $4, $5, $6) RETURNING id""",
-                athlete_id, paid_on, period_start, amount, visits, tariff_id,
+                """INSERT INTO payments (athlete_id, paid_on, period_start, amount)
+                   VALUES ($1, $2, $3, $4) RETURNING id""",
+                athlete_id, paid_on, period_start, amount,
             )
             await self._sync_last_payment(conn, athlete_id)
         return payment_id
 
-    async def add_single_visit(self, gym_id: int, athlete_id: int, day: date, amount: Decimal | None,
-                               tariff_id: int | None, user_id: int | None) -> int | None:
-        """Разовое занятие: оплата, которая не продлевает абонемент, + отметка посещения."""
-        async with self.pool.acquire() as conn, conn.transaction():
-            if await self._lock_athlete(conn, gym_id, athlete_id) is None:
-                return None
-            payment_id = await conn.fetchval(
-                """INSERT INTO payments (athlete_id, paid_on, period_start, amount, kind, visits, tariff_id)
-                   VALUES ($1, $2, $2, $3, 'single', 1, $4) RETURNING id""",
-                athlete_id, day, amount, tariff_id,
-            )
-            await conn.execute(
-                """INSERT INTO attendance (athlete_id, day, marked_by) VALUES ($1, $2, $3)
-                   ON CONFLICT DO NOTHING""",
-                athlete_id, day, user_id,
-            )
-        return payment_id
-
     async def renew(
         self, gym_id: int, athlete_id: int, today: date, amount: Decimal | None,
-        visits: int | None = None, tariff_id: int | None = None,
     ) -> tuple[int, date] | None:
         """Продлевает оплату на месяц, не сбивая дату: новый период начинается там,
-        где закончился прошлый. Если оплат не было — с сегодняшнего дня.
+        где закончился прошлый. Если оплат не было или спортсмен вернулся после долгого
+        перерыва (service.RESTART_AFTER_DAYS) — с сегодняшнего дня.
 
         Возвращает (id оплаты, начало нового периода) или None, если спортсмена нет.
         Блокировка строки спортсмена не даёт двум одновременным нажатиям получить один период.
@@ -720,20 +749,11 @@ class Database:
                 if any(f.is_active(today) for f in freezes):
                     raise service.ValidationError("Абонемент заморожен — сначала разморозьте его")
                 # Новый месяц начинается там, где кончился прошлый (с учётом заморозок)
-                period_start = service.paid_until(last, freezes, today)
-                # …но если занятия абонемента уже израсходованы раньше срока — новый начинается сегодня
-                usage = await conn.fetchrow(
-                    """SELECT (SELECT visits FROM payments WHERE athlete_id = $1 AND kind = 'month'
-                               ORDER BY period_start DESC, id DESC LIMIT 1) AS visit_limit,
-                              (SELECT COUNT(*) FROM attendance WHERE athlete_id = $1 AND day >= $2) AS used""",
-                    athlete_id, last,
-                )
-                if usage["visit_limit"] is not None and usage["used"] >= usage["visit_limit"] and today < period_start:
-                    period_start = today
+                period_start = service.renew_start(service.paid_until(last, freezes, today), today)
             payment_id = await conn.fetchval(
-                """INSERT INTO payments (athlete_id, paid_on, period_start, amount, visits, tariff_id)
-                   VALUES ($1, $2, $3, $4, $5, $6) RETURNING id""",
-                athlete_id, today, period_start, amount, visits, tariff_id,
+                """INSERT INTO payments (athlete_id, paid_on, period_start, amount)
+                   VALUES ($1, $2, $3, $4) RETURNING id""",
+                athlete_id, today, period_start, amount,
             )
             await self._sync_last_payment(conn, athlete_id)
         return payment_id, period_start
@@ -742,17 +762,6 @@ class Database:
         return await self.pool.fetchval(
             """SELECT p.amount FROM payments p JOIN athletes a ON a.id = p.athlete_id
                WHERE p.athlete_id = $1 AND a.gym_id = $2 AND p.amount IS NOT NULL AND p.kind = 'month'
-               ORDER BY p.period_start DESC, p.id DESC LIMIT 1""",
-            athlete_id, gym_id,
-        )
-
-    async def last_membership(self, gym_id: int, athlete_id: int) -> asyncpg.Record | None:
-        """Последний абонемент: «Оплатил» повторяет его сумму, тариф и число занятий."""
-        return await self.pool.fetchrow(
-            """SELECT p.amount, p.visits, p.tariff_id, t.name AS tariff_name
-               FROM payments p JOIN athletes a ON a.id = p.athlete_id
-               LEFT JOIN tariffs t ON t.id = p.tariff_id
-               WHERE p.athlete_id = $1 AND a.gym_id = $2 AND p.kind = 'month'
                ORDER BY p.period_start DESC, p.id DESC LIMIT 1""",
             athlete_id, gym_id,
         )
@@ -834,71 +843,6 @@ class Database:
                RETURNING f.athlete_id""",
             freeze_id, gym_id,
         )
-
-    # ---------- тарифы ----------
-    async def list_tariffs(self, gym_id: int) -> list[asyncpg.Record]:
-        return await self.pool.fetch(
-            """SELECT id, name, kind, visits, price FROM tariffs WHERE gym_id = $1
-               ORDER BY kind, price NULLS LAST, name""",
-            gym_id,
-        )
-
-    async def get_tariff(self, gym_id: int, tariff_id: int) -> asyncpg.Record | None:
-        return await self.pool.fetchrow(
-            "SELECT id, name, kind, visits, price FROM tariffs WHERE id = $1 AND gym_id = $2", tariff_id, gym_id
-        )
-
-    async def save_tariff(self, gym_id: int, tariff_id: int | None, name: str, kind: str,
-                          visits: int | None, price: Decimal | None) -> int | None:
-        if tariff_id is None:
-            return await self.pool.fetchval(
-                """INSERT INTO tariffs (gym_id, name, kind, visits, price) VALUES ($1, $2, $3, $4, $5)
-                   RETURNING id""",
-                gym_id, name, kind, visits, price,
-            )
-        return await self.pool.fetchval(
-            """UPDATE tariffs SET name = $3, kind = $4, visits = $5, price = $6
-               WHERE id = $1 AND gym_id = $2 RETURNING id""",
-            tariff_id, gym_id, name, kind, visits, price,
-        )
-
-    async def delete_tariff(self, gym_id: int, tariff_id: int) -> bool:
-        # В старых оплатах tariff_id станет NULL, суммы и занятия сохранятся
-        result = await self.pool.execute("DELETE FROM tariffs WHERE id = $1 AND gym_id = $2", tariff_id, gym_id)
-        return result != "DELETE 0"
-
-    # ---------- посещения ----------
-    async def attendance_on(self, gym_id: int, day: date) -> list[int]:
-        rows = await self.pool.fetch(
-            """SELECT t.athlete_id FROM attendance t JOIN athletes a ON a.id = t.athlete_id
-               WHERE a.gym_id = $1 AND t.day = $2""",
-            gym_id, day,
-        )
-        return [r["athlete_id"] for r in rows]
-
-    async def set_attendance(self, gym_id: int, athlete_id: int, day: date, present: bool,
-                             user_id: int | None) -> bool:
-        """Отмечает/снимает посещение. False — спортсмена нет в зале."""
-        async with self.pool.acquire() as conn, conn.transaction():
-            if await self._lock_athlete(conn, gym_id, athlete_id) is None:
-                return False
-            if present:
-                await conn.execute(
-                    """INSERT INTO attendance (athlete_id, day, marked_by) VALUES ($1, $2, $3)
-                       ON CONFLICT DO NOTHING""",
-                    athlete_id, day, user_id,
-                )
-            else:
-                await conn.execute("DELETE FROM attendance WHERE athlete_id = $1 AND day = $2", athlete_id, day)
-            return True
-
-    async def recent_visits(self, gym_id: int, athlete_id: int, limit: int = 30) -> list[date]:
-        rows = await self.pool.fetch(
-            """SELECT t.day FROM attendance t JOIN athletes a ON a.id = t.athlete_id
-               WHERE t.athlete_id = $1 AND a.gym_id = $2 ORDER BY t.day DESC LIMIT $3""",
-            athlete_id, gym_id, limit,
-        )
-        return [r["day"] for r in rows]
 
     # ---------- спортсмены и родители в Telegram ----------
     async def create_client_link(self, gym_id: int, athlete_id: int, days: int = 30) -> str | None:
@@ -982,21 +926,11 @@ class Database:
     # ---------- выгрузка ----------
     async def export_payments(self, gym_id: int) -> list[asyncpg.Record]:
         return await self.pool.fetch(
-            """SELECT p.paid_on, a.full_name, g.group_name, p.kind, t.name AS tariff_name,
-                      p.period_start, p.visits, p.amount
+            """SELECT p.paid_on, a.full_name, g.group_name, p.kind, p.period_start, p.amount
                FROM payments p JOIN athletes a ON a.id = p.athlete_id
-               LEFT JOIN groups g ON g.group_id = a.group_id LEFT JOIN tariffs t ON t.id = p.tariff_id
+               LEFT JOIN groups g ON g.group_id = a.group_id
                WHERE a.gym_id = $1 ORDER BY p.paid_on DESC, p.id DESC""",
             gym_id,
-        )
-
-    async def export_attendance(self, gym_id: int, since: date) -> list[asyncpg.Record]:
-        return await self.pool.fetch(
-            """SELECT t.day, a.full_name, g.group_name
-               FROM attendance t JOIN athletes a ON a.id = t.athlete_id
-               LEFT JOIN groups g ON g.group_id = a.group_id
-               WHERE a.gym_id = $1 AND t.day >= $2 ORDER BY t.day DESC, a.full_name""",
-            gym_id, since,
         )
 
     # ---------- служебное ----------

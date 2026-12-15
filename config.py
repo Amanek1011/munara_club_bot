@@ -47,7 +47,8 @@ class Config:
     # Владельцы бота (необязательно): получают уведомления о новых залах и команду /stats.
     # При переходе со «старой» версии с одним залом они становятся владельцами этого зала.
     admin_ids: frozenset[int]
-    # 1 — любой пользователь Telegram может создать свой зал; 0 — только владельцы бота (ADMIN_ID)
+    # 1 — любой пользователь Telegram может создать свой зал; 0 (по умолчанию) — только владельцы
+    # бота (ADMIN_ID). Остальные попадают в бот только по приглашению или по ID, добавленному владельцем зала.
     open_registration: bool
 
     # Параметры подключения к PostgreSQL для asyncpg: либо {"dsn": DATABASE_URL}, либо user/password/…
@@ -104,7 +105,7 @@ def load_config() -> Config:
     return Config(
         token=_required("TOKEN"),
         admin_ids=_parse_admin_ids(os.getenv("ADMIN_ID", "")),
-        open_registration=os.getenv("OPEN_REGISTRATION", "1").strip().lower() in ("1", "true", "yes"),
+        open_registration=os.getenv("OPEN_REGISTRATION", "0").strip().lower() in ("1", "true", "yes"),
         db_params=_db_params(),
         webapp_url=webapp_url,
         use_webhook=use_webhook,
