@@ -20,7 +20,7 @@ from aiogram.types import (
     WebAppInfo,
 )
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler
-from aiohttp import web
+from aiohttp import ClientSession, ClientTimeout, web
 
 import service
 from api import create_app
@@ -458,6 +458,36 @@ async def reminders_loop() -> None:
         await asyncio.sleep(60)
 
 
+async def keep_alive_loop() -> None:
+    """Не даёт бесплатному Render усыпить сервис: раз в KEEP_ALIVE_MINUTES минут заходит на свой
+    публичный адрес. Запрос идёт через интернет, поэтому Render считает его входящим трафиком.
+    Если адрес несколько раз подряд не отвечает — пишет владельцам бота."""
+    url = f"{config.webapp_url}/health"
+    failures, alerted = 0, False
+    async with ClientSession(timeout=ClientTimeout(total=30)) as session:
+        while True:
+            await asyncio.sleep(config.keep_alive_minutes * 60)
+            try:
+                async with session.get(url) as resp:
+                    ok = resp.status == 200
+            except Exception as e:
+                log.warning("Самопроверка %s не удалась: %s", url, e)
+                ok = False
+            if ok:
+                if alerted:
+                    await notify_users(config.admin_ids, "Бот снова доступен по своему адресу.")
+                failures, alerted = 0, False
+                continue
+            failures += 1
+            if failures == 3 and not alerted:
+                alerted = True
+                await notify_users(
+                    config.admin_ids,
+                    f"Бот не может достучаться до своего адреса {url} уже {failures} раза подряд. "
+                    "Мини-приложение может не открываться — проверьте сервис в панели Render.",
+                )
+
+
 # ---------- запуск ----------
 async def setup_bot_ui() -> None:
     await bot.set_my_commands([
@@ -518,6 +548,10 @@ async def main() -> None:
 
     await setup_bot_ui()
     reminders = asyncio.create_task(reminders_loop())
+    keep_alive = None
+    if config.use_webhook and config.keep_alive_minutes > 0:
+        keep_alive = asyncio.create_task(keep_alive_loop())
+        log.info("Самопинг каждые %s мин: %s/health", config.keep_alive_minutes, config.webapp_url)
     try:
         if config.use_webhook:
             await bot.set_webhook(
@@ -534,6 +568,8 @@ async def main() -> None:
             await dp.start_polling(bot)
     finally:
         reminders.cancel()
+        if keep_alive is not None:
+            keep_alive.cancel()
         await runner.cleanup()
         await db.disconnect()
         await bot.session.close()

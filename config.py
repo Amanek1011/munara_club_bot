@@ -60,6 +60,9 @@ class Config:
     use_webhook: bool
     web_host: str
     web_port: int
+    # Раз в столько минут сервис сам заходит на свой публичный адрес (/health), чтобы бесплатный
+    # Render не усыплял его через 15 минут без запросов. 0 — выключено. Работает только в режиме webhook.
+    keep_alive_minutes: int
 
     tz: ZoneInfo
     # Настройки по умолчанию для новых залов (каждый зал потом меняет их у себя)
@@ -121,6 +124,7 @@ def load_config() -> Config:
         plan_price_stars=int(os.getenv("PLAN_PRICE_STARS", "350")),
         plan_days=int(os.getenv("PLAN_DAYS", "30")),
         support_contact=os.getenv("SUPPORT_CONTACT", "").strip(),
+        keep_alive_minutes=max(0, int(os.getenv("KEEP_ALIVE_MINUTES", "10"))),
     )
 
 
