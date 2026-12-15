@@ -25,7 +25,7 @@ services:
       - key: CURRENCY
         value: сом
       - key: FREE_ATHLETES    # бесплатно до стольких спортсменов; 0 — подписка выключена
-        value: "20"
+        value: "0"
       - key: PLAN_PRICE_STARS # цена подписки в звёздах Telegram
         value: "350"
       - key: PLAN_DAYS

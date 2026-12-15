@@ -117,7 +117,7 @@ def load_config() -> Config:
         reminder_days=_parse_days(os.getenv("REMINDER_DAYS", "0,2,4")),
         currency=os.getenv("CURRENCY", "сом"),
         legacy_gym_name=os.getenv("GYM_NAME", "Мой зал"),
-        free_athletes=int(os.getenv("FREE_ATHLETES", "20")),
+        free_athletes=int(os.getenv("FREE_ATHLETES", "0")),
         plan_price_stars=int(os.getenv("PLAN_PRICE_STARS", "350")),
         plan_days=int(os.getenv("PLAN_DAYS", "30")),
         support_contact=os.getenv("SUPPORT_CONTACT", "").strip(),
