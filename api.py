@@ -478,12 +478,21 @@ async def update_athlete(request: web.Request) -> web.Response:
 
 
 async def delete_athlete(request: web.Request) -> web.Response:
-    gym_id = _require_role(request, *MANAGERS)
+    """Удалить спортсмена: владелец и администратор — любого, тренер — только из своих групп
+    (чужих _athlete и так не находит). Об удалении тренером сообщаем владельцам."""
+    gym_id = _gym_id(request)
     athlete_id = _int_param(request, "id")
     row = await _athlete(request, athlete_id)
     if not await request.app[DB_KEY].delete_athlete(gym_id, athlete_id):
         raise ApiError(404, "Спортсмен не найден")
     await _audit(request, f"Удалён спортсмен {row['full_name']}")
+    member = request["member"]
+    if member["role"] == "trainer":
+        who = member["staff_name"] or _display_name(request["user"])
+        group = f" (группа «{row['group_name']}»)" if row.get("group_name") else ""
+        owners = [u for u in await request.app[DB_KEY].owner_ids(gym_id) if u != request["user"].id]
+        await _notify(request, owners, f"Тренер {who} удалил спортсмена {row['full_name']}{group} "
+                                       f"в зале «{member['name']}» вместе с историей оплат.")
     return web.json_response({"ok": True})
 
 

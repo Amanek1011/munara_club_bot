@@ -121,7 +121,7 @@ const ROLE_NAMES = { owner: "Владелец", admin: "Администрато
 const ROLE_HINTS = {
   owner: "Всё, включая доход, настройки зала, сотрудников и журнал.",
   admin: "Спортсмены, оплаты, заморозки и группы. Не видит доход и настройки.",
-  trainer: "Только спортсмены своих групп: отмечает оплаты и заморозки, добавляет новых. Новую группу может попросить — её подтверждает владелец.",
+  trainer: "Только спортсмены своих групп: отмечает оплаты и заморозки, добавляет и удаляет спортсменов. Новую группу может попросить — её подтверждает владелец.",
 };
 const role = () => state.me.gym.role;
 const isOwner = () => role() === "owner";
@@ -563,9 +563,9 @@ async function renderDetail(id) {
       </div>`; }).join("")}</div>`
       : `<div class="list"><div class="line hint-line">Оплат пока нет</div></div>`}
 
-    ${canManage() ? `<div class="list danger-zone">
+    <div class="list danger-zone">
       <button class="action danger" data-action="delete">Удалить спортсмена</button>
-    </div>` : ""}
+    </div>
   `;
 
   bindBack();
