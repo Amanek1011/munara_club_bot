@@ -292,6 +292,15 @@ def clean_time(value) -> time:
         raise ValidationError("Время напоминания — в формате ЧЧ:ММ")
 
 
+WEEKDAY_SHORT = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
+
+
+def weekdays_text(days) -> str:
+    """[0, 2, 4] → «Пн, Ср, Пт»; все семь дней → «каждый день»."""
+    days = sorted(set(days))
+    return "каждый день" if len(days) == 7 else ", ".join(WEEKDAY_SHORT[d] for d in days)
+
+
 def clean_weekdays(value) -> list[int]:
     if not isinstance(value, list):
         raise ValidationError("Выберите дни напоминаний")

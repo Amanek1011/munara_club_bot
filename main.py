@@ -354,13 +354,26 @@ async def notify_gym_created(gym_id: int, name: str, user) -> None:
 
 
 # ---------- напоминания ----------
-def reminder_due(now: datetime, gym) -> bool:
-    """Сегодня у зала день напоминаний и время уже наступило."""
-    return now.weekday() in gym["reminder_days"] and now.time() >= gym["reminder_time"]
+def reminder_due(now: datetime, settings) -> bool:
+    """Сегодня у группы (или зала) день напоминаний и время уже наступило."""
+    return now.weekday() in settings["reminder_days"] and now.time() >= settings["reminder_time"]
 
 
-async def send_gym_reminder(gym, today) -> None:
+async def reminder_buckets(gym) -> list[tuple[int | None, object]]:
+    """У каждой группы свои время и дни напоминаний; спортсмены без группы — по настройкам зала."""
+    return [(g["id"], g) for g in await db.list_groups(gym["id"])] + [(None, gym)]
+
+
+def _claim_key(kind: str, group_id: int | None) -> str:
+    # Для спортсменов без группы — прежний ключ, чтобы после обновления не было повтора
+    return kind if group_id is None else f"{kind}_group{group_id}"
+
+
+async def send_gym_reminder(gym, today, group_ids: set | None = None) -> None:
+    """Список должников сотрудникам. group_ids — только эти группы (None в наборе — без группы)."""
     athletes = await db.list_athletes(gym["id"])
+    if group_ids is not None:
+        athletes = [a for a in athletes if a["group_id"] in group_ids]
     for member in await db.list_staff(gym["id"]):
         # Каждому — свой список: тренеру только его группы
         text = service.build_reminder_text(visible_athletes(athletes, member["role"], member["group_ids"]), today)
@@ -374,12 +387,14 @@ async def send_gym_reminder(gym, today) -> None:
             log.warning("Не удалось отправить напоминание %s: %s", member["user_id"], e)
 
 
-async def send_client_reminders(gym, today) -> None:
+async def send_client_reminders(gym, today, group_ids: set | None = None) -> None:
     """Напоминания спортсменам и родителям: каждое — один раз за период."""
     subscribers = await db.clients_by_athlete(gym["id"])
     if not subscribers:
         return
     for a in await db.list_athletes(gym["id"]):
+        if group_ids is not None and a["group_id"] not in group_ids:
+            continue
         users = subscribers.get(a["id"])
         if not users:
             continue
@@ -429,6 +444,28 @@ async def send_file(user_id: int, data: bytes, filename: str, caption: str) -> N
     await bot.send_document(user_id, BufferedInputFile(data, filename=filename), caption=caption)
 
 
+async def check_gym_reminders(gym, now: datetime) -> None:
+    """Всё, что пора отправить по залу: должники сотрудникам, напоминания родителям, подписка."""
+    today = now.date()
+    staff_due, client_due = set(), set()
+    for group_id, settings in await reminder_buckets(gym):
+        if reminder_due(now, settings) and await db.claim_reminder(
+                gym["id"], today, _claim_key("last_reminder", group_id)):
+            staff_due.add(group_id)
+        # Спортсменам и родителям — каждый день во время напоминаний их группы
+        if (gym["client_reminders"] and now.time() >= settings["reminder_time"]
+                and await db.claim_reminder(gym["id"], today, _claim_key("client_reminder", group_id))):
+            client_due.add(group_id)
+    if staff_due:
+        # Группы с одинаковым временем — одним сообщением
+        log.info("Напоминание залу %s за %s, группы %s", gym["id"], today, staff_due)
+        await send_gym_reminder(gym, today, staff_due)
+    if client_due:
+        await send_client_reminders(gym, today, client_due)
+    if now.time() >= gym["reminder_time"] and await db.claim_reminder(gym["id"], today, "plan_notice"):
+        await send_plan_notice(gym, today)
+
+
 async def reminders_loop() -> None:
     """Раз в минуту проверяет, не пора ли какому-нибудь залу отправить напоминание.
 
@@ -440,15 +477,7 @@ async def reminders_loop() -> None:
             now = datetime.now(config.tz)
             for gym in await db.list_gyms():
                 try:
-                    if reminder_due(now, gym) and await db.claim_reminder(gym["id"], now.date()):
-                        log.info("Напоминание залу %s за %s", gym["id"], now.date())
-                        await send_gym_reminder(gym, now.date())
-                    # Спортсменам и родителям — каждый день в то же время
-                    if (gym["client_reminders"] and now.time() >= gym["reminder_time"]
-                            and await db.claim_reminder(gym["id"], now.date(), "client_reminder")):
-                        await send_client_reminders(gym, now.date())
-                    if now.time() >= gym["reminder_time"] and await db.claim_reminder(gym["id"], now.date(), "plan_notice"):
-                        await send_plan_notice(gym, now.date())
+                    await check_gym_reminders(gym, now)
                 except Exception:
                     # Ошибка в одном зале не должна мешать остальным
                     log.exception("Ошибка напоминания зала %s", gym["id"])

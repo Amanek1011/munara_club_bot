@@ -119,6 +119,11 @@ ALTER TABLE groups ADD COLUMN IF NOT EXISTS requested_by BIGINT;
 DROP INDEX IF EXISTS groups_gym_name_uq;
 CREATE UNIQUE INDEX IF NOT EXISTS groups_gym_active_name_uq ON groups (gym_id, lower(group_name))
     WHERE status = 'active';
+-- У каждой группы свои время и дни напоминаний о должниках. Сначала копируем настройки зала
+ALTER TABLE groups ADD COLUMN IF NOT EXISTS reminder_time TIME;
+ALTER TABLE groups ADD COLUMN IF NOT EXISTS reminder_days SMALLINT[];
+UPDATE groups g SET reminder_time = z.reminder_time, reminder_days = z.reminder_days
+FROM gyms z WHERE z.id = g.gym_id AND (g.reminder_time IS NULL OR g.reminder_days IS NULL);
 
 CREATE TABLE IF NOT EXISTS athletes (
     id           SERIAL PRIMARY KEY,
@@ -585,10 +590,13 @@ class Database:
     async def list_groups(self, gym_id: int) -> list[asyncpg.Record]:
         """Подтверждённые группы зала."""
         return await self.pool.fetch(
-            """SELECT g.group_id AS id, g.group_name AS name, COUNT(a.id) AS athletes
-               FROM groups g LEFT JOIN athletes a ON a.group_id = g.group_id
+            """SELECT g.group_id AS id, g.group_name AS name, COUNT(a.id) AS athletes,
+                      COALESCE(g.reminder_time, z.reminder_time) AS reminder_time,
+                      COALESCE(g.reminder_days, z.reminder_days) AS reminder_days
+               FROM groups g JOIN gyms z ON z.id = g.gym_id
+               LEFT JOIN athletes a ON a.group_id = g.group_id
                WHERE g.gym_id = $1 AND g.status = 'active'
-               GROUP BY g.group_id ORDER BY lower(g.group_name)""",
+               GROUP BY g.group_id, z.id ORDER BY lower(g.group_name)""",
             gym_id,
         )
 
@@ -607,7 +615,8 @@ class Database:
             "SELECT 1 FROM groups WHERE group_id = $1 AND gym_id = $2 AND status = 'active'", group_id, gym_id
         ))
 
-    async def add_group(self, gym_id: int, name: str, requested_by: int | None = None) -> int | None:
+    async def add_group(self, gym_id: int, name: str, requested_by: int | None = None,
+                        reminder_time: time | None = None, reminder_days: list[int] | None = None) -> int | None:
         """None — группа с таким названием уже есть. requested_by — тренер: группа ждёт подтверждения
         (заявка не занимает название, пока её не подтвердили)."""
         if requested_by and await self.pool.fetchval(
@@ -618,9 +627,11 @@ class Database:
             return None
         try:
             return await self.pool.fetchval(
-                """INSERT INTO groups (gym_id, group_name, status, requested_by) VALUES ($1, $2, $3, $4)
+                """INSERT INTO groups (gym_id, group_name, status, requested_by, reminder_time, reminder_days)
+                   SELECT $1, $2, $3, $4, COALESCE($5, z.reminder_time), COALESCE($6, z.reminder_days)
+                   FROM gyms z WHERE z.id = $1
                    RETURNING group_id""",
-                gym_id, name, "pending" if requested_by else "active", requested_by,
+                gym_id, name, "pending" if requested_by else "active", requested_by, reminder_time, reminder_days,
             )
         except asyncpg.UniqueViolationError:
             return None
@@ -664,6 +675,15 @@ class Database:
             )
         except asyncpg.UniqueViolationError:
             return None
+        return result != "UPDATE 0"
+
+    async def set_group_reminders(self, gym_id: int, group_id: int, reminder_time: time,
+                                  reminder_days: list[int]) -> bool:
+        result = await self.pool.execute(
+            """UPDATE groups SET reminder_time = $3, reminder_days = $4
+               WHERE group_id = $1 AND gym_id = $2 AND status = 'active'""",
+            group_id, gym_id, reminder_time, reminder_days,
+        )
         return result != "UPDATE 0"
 
     async def delete_group(self, gym_id: int, group_id: int) -> bool:

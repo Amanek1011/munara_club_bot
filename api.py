@@ -239,7 +239,16 @@ def _plan_json(gym) -> dict:
 
 
 def _group_json(row) -> dict:
-    return {"id": row["id"], "name": row["name"], "athletes": row["athletes"]}
+    return {"id": row["id"], "name": row["name"], "athletes": row["athletes"],
+            "reminder_time": row["reminder_time"].strftime("%H:%M"),
+            "reminder_days": sorted(row["reminder_days"])}
+
+
+def _group_reminders(body: dict):
+    """Время и дни напоминаний группы из запроса; (None, None) — не передавали."""
+    if "reminder_time" not in body and "reminder_days" not in body:
+        return None, None
+    return service.clean_time(body.get("reminder_time")), service.clean_weekdays(body.get("reminder_days"))
 
 
 def _invite_link(request: web.Request, token: str) -> str:
@@ -591,7 +600,10 @@ async def create_group(request: web.Request) -> web.Response:
     trainer = request["member"]["role"] == "trainer"
     body = await _json_body(request)
     name = service.clean_group_name(body.get("name"))
-    group_id = await db.add_group(gym_id, name, requested_by=request["user"].id if trainer else None)
+    # Напоминания новой группы задают владелец и администратор; иначе — как у зала
+    r_time, r_days = (None, None) if trainer else _group_reminders(body)
+    group_id = await db.add_group(gym_id, name, requested_by=request["user"].id if trainer else None,
+                                  reminder_time=r_time, reminder_days=r_days)
     if group_id is None:
         raise ApiError(409, "Группа с таким названием уже есть")
     if trainer:
@@ -632,12 +644,20 @@ async def rename_group(request: web.Request) -> web.Response:
     group_id = _int_param(request, "id")
     body = await _json_body(request)
     name = service.clean_group_name(body.get("name"))
-    result = await request.app[DB_KEY].rename_group(gym_id, group_id, name)
+    r_time, r_days = _group_reminders(body)
+    db = request.app[DB_KEY]
+    old = await db.get_group(gym_id, group_id)
+    result = await db.rename_group(gym_id, group_id, name)
     if result is None:
         raise ApiError(409, "Группа с таким названием уже есть")
-    if not result:
+    if not result or old is None:
         raise ApiError(404, "Группа не найдена")
-    await _audit(request, f"Группа переименована в {name}")
+    if old["name"] != name:
+        await _audit(request, f"Группа {old['name']} переименована в {name}")
+    if r_time is not None:
+        await db.set_group_reminders(gym_id, group_id, r_time, r_days)
+        await _audit(request, f"Напоминания группы {name}: "
+                     + (f"{service.weekdays_text(r_days)} в {r_time.strftime('%H:%M')}" if r_days else "выключены"))
     return web.json_response({"ok": True})
 
 

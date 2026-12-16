@@ -1031,6 +1031,41 @@ async function renderDeleteGym() {
 // ---------- экран: настройки зала ----------
 const WEEKDAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
 
+// «Пн, Ср, Пт в 18:00» / «каждый день в 18:00» / «выключены»
+function reminderLine(time, days) {
+  if (!days.length) return "напоминания выключены";
+  const sorted = [...days].sort((a, b) => a - b);
+  return `${sorted.length === 7 ? "каждый день" : sorted.map((d) => WEEKDAYS[d]).join(", ")} в ${time}`;
+}
+
+// Поля «Время» и «Дни» напоминаний (зал и группы)
+function reminderFields(time, days) {
+  const chosen = new Set(days);
+  return `
+    <div class="form">
+      <label class="field"><span>Время</span>
+        <input name="reminder_time" type="time" required value="${time}"></label>
+      <div class="field"><span>Дни</span>
+        <div class="days">${WEEKDAYS.map((d, i) =>
+          `<button type="button" class="day ${chosen.has(i) ? "active" : ""}" data-day="${i}">${d}</button>`).join("")}
+        </div>
+      </div>
+    </div>`;
+}
+
+function bindReminderFields(days) {
+  const chosen = new Set(days);
+  app.querySelectorAll("[data-day]").forEach((el) => {
+    el.onclick = () => {
+      const d = Number(el.dataset.day);
+      if (chosen.has(d)) chosen.delete(d); else chosen.add(d);
+      el.classList.toggle("active", chosen.has(d));
+      haptic("selection");
+    };
+  });
+  return chosen;
+}
+
 async function renderSettings() {
   const gym = state.me.gym;
   const owner = isOwner();
@@ -1060,21 +1095,14 @@ async function renderSettings() {
         <label class="field"><span>Название</span>
           <input name="name" maxlength="80" autocomplete="off" required value="${esc(gym.name)}"></label>
       </div>
-      <div class="section-title">Напоминания о должниках</div>
-      <div class="form">
-        <label class="field"><span>Время</span>
-          <input name="reminder_time" type="time" required value="${gym.reminder_time}"></label>
-        <div class="field"><span>Дни</span>
-          <div class="days">${WEEKDAYS.map((d, i) =>
-            `<button type="button" class="day ${chosen.has(i) ? "active" : ""}" data-day="${i}">${d}</button>`).join("")}
-          </div>
-        </div>
-      </div>
-      <div class="hint">В эти дни бот пришлёт список должников всем сотрудникам зала (тренерам — только по их группам). Не выбрано ни одного дня — напоминаний не будет.</div>
+      <div class="section-title">Напоминания: спортсмены без группы</div>
+      ${reminderFields(gym.reminder_time, gym.reminder_days)}
+      <div class="hint">У каждой группы свои время и дни напоминаний: «Группы» → нажмите на группу.
+        Здесь — для спортсменов без группы; эти же настройки получают новые группы.</div>
       <div class="list" style="margin-top:12px">
         <button type="button" class="choice multi ${gym.client_reminders ? "active" : ""}" data-action="client-reminders">
           <span class="grow">Напоминать спортсменам и родителям
-            <div class="sub">Тем, кто подписался по ссылке из карточки спортсмена. Каждый день в это время.</div></span>
+            <div class="sub">Тем, кто подписался по ссылке из карточки спортсмена. Каждый день во время напоминаний группы спортсмена.</div></span>
         </button>
       </div>
       ${formTail}
@@ -1421,7 +1449,7 @@ async function renderGroups() {
       <${trainer ? "div" : "button"} class="row" data-id="${g.id}">
         <span class="row-main">
           <span class="row-name">${esc(g.name)}</span>
-          <span class="row-sub">${people(g.athletes)}</span>
+          <span class="row-sub">${people(g.athletes)} · ${reminderLine(g.reminder_time, g.reminder_days)}</span>
         </span>
       </${trainer ? "div" : "button"}>`).join("")}</div>`
       : `<div class="empty">${trainer ? "У вас пока нет групп." : "Групп пока нет. Например, «Вечерняя» и «Детская»."}</div>`}
@@ -1440,6 +1468,10 @@ async function renderGroupForm(id) {
   const editing = id != null;
   const g = editing ? groups().find((x) => x.id === id) : null;
   if (editing && !g) { back(); return; }
+  const manage = canManage();  // напоминания группы настраивают владелец и администратор
+  const gym = state.me.gym;
+  const rTime = g?.reminder_time || gym.reminder_time;
+  const rDays = g?.reminder_days || gym.reminder_days;
 
   app.innerHTML = `
     ${backLink()}
@@ -1451,6 +1483,12 @@ async function renderGroupForm(id) {
         <label class="field"><span>Название</span>
           <input name="name" maxlength="50" autocomplete="off" required value="${esc(g?.name)}"></label>
       </div>
+      ${manage ? `
+      <div class="section-title">Напоминания о должниках</div>
+      ${reminderFields(rTime, rDays)}
+      <div class="hint">В эти дни бот пришлёт список должников этой группы владельцу, администраторам
+        и тренеру группы. В это же время приходят напоминания спортсменам и родителям.
+        Не выбрано ни одного дня — напоминаний о должниках не будет.</div>` : ""}
       ${formTail}
     </form>
     ${editing ? `<div class="list danger-zone"><button class="action danger" data-action="delete">Удалить группу</button></div>` : ""}
@@ -1458,10 +1496,16 @@ async function renderGroupForm(id) {
   bindBack();
   const form = app.querySelector("form");
   if (!editing) form.name.focus();
+  const chosen = manage ? bindReminderFields(rDays) : null;
   bindForm(form, editing ? "Сохранить" : role() === "trainer" ? "Отправить на подтверждение" : "Создать", async () => {
     let pending = false;
-    if (editing) await api("PUT", `/api/groups/${id}`, { name: form.name.value });
-    else pending = (await api("POST", "/api/groups", { name: form.name.value })).pending;
+    const body = { name: form.name.value };
+    if (manage) {
+      body.reminder_time = form.reminder_time.value;
+      body.reminder_days = [...chosen];
+    }
+    if (editing) await api("PUT", `/api/groups/${id}`, body);
+    else pending = (await api("POST", "/api/groups", body)).pending;
     state.list = null;
     haptic("success");
     back();
