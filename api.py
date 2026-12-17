@@ -13,6 +13,8 @@
 Чужое (другой зал или не своя группа у тренера) выглядит как «не найдено» (404).
 """
 import logging
+import time
+from collections import deque
 from html import escape
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -47,6 +49,45 @@ NOTIFY_KEY = web.AppKey("notify", object)
 MANAGERS = ("owner", "admin")
 
 
+class RateLimiter:
+    """Не больше limit запросов за window секунд с одного ключа (Telegram ID).
+    Защищает базу и бота от зациклившегося приложения или чужого скрипта с украденным входом."""
+
+    def __init__(self, limit: int, window: float = 60.0):
+        self.limit, self.window = limit, window
+        self.hits: dict[int, deque] = {}
+
+    def allow(self, key: int, now: float | None = None) -> bool:
+        now = time.monotonic() if now is None else now
+        if len(self.hits) > 5000:  # не копим память на тех, кто давно не заходил
+            self.hits = {k: q for k, q in self.hits.items() if q and q[-1] > now - self.window}
+        q = self.hits.setdefault(key, deque())
+        while q and q[0] <= now - self.window:
+            q.popleft()
+        if len(q) >= self.limit:
+            return False
+        q.append(now)
+        return True
+
+
+# Обычная работа — это несколько запросов в минуту; лимиты с большим запасом
+READ_LIMIT_KEY = web.AppKey("read_limit", RateLimiter)
+WRITE_LIMIT_KEY = web.AppKey("write_limit", RateLimiter)
+READ_LIMIT_PER_MIN = 180
+WRITE_LIMIT_PER_MIN = 60
+
+# Заголовки безопасности для страниц мини-приложения: скрипты — только свои и telegram.org,
+# запросы — только к своему серверу
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self' https://telegram.org; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'"
+    ),
+}
+
+
 class ApiError(Exception):
     def __init__(self, status: int, message: str, **extra):
         super().__init__(message)
@@ -67,6 +108,8 @@ async def errors_middleware(request: web.Request, handler):
         return _json_error(e.status, e.message, **e.extra)
     except service.ValidationError as e:
         return _json_error(400, str(e))
+    except service.NeedsConfirm as e:
+        return _json_error(409, str(e), confirm=True)
     except web.HTTPException as e:
         if request.path.startswith("/api/") and e.status >= 400:
             # Неизвестный адрес или метод API — тоже JSON, чтобы приложение показало понятную ошибку
@@ -78,6 +121,10 @@ async def errors_middleware(request: web.Request, handler):
     if not request.path.startswith("/api/"):
         # Telegram агрессивно кэширует мини-приложения — пусть всегда перепроверяет
         response.headers["Cache-Control"] = "no-cache"
+        response.headers.update(SECURITY_HEADERS)
+    else:
+        response.headers["Cache-Control"] = "no-store"  # личные данные не кладём в кэш
+        response.headers["X-Content-Type-Options"] = "nosniff"
     return response
 
 
@@ -102,6 +149,10 @@ async def auth_middleware(request: web.Request, handler):
 
     if data.user is None:
         raise ApiError(403, "Нет доступа")
+    limiter = request.app[READ_LIMIT_KEY if request.method == "GET" else WRITE_LIMIT_KEY]
+    if not limiter.allow(data.user.id):
+        log.warning("Слишком много запросов от %s (%s %s)", data.user.id, request.method, request.path)
+        raise ApiError(429, "Слишком много запросов — подождите минуту")
 
     request["user"] = data.user
     # Зал и роль пользователя (None — он ещё не создал зал и ни в одном не работает)
@@ -367,8 +418,11 @@ async def delete_gym(request: web.Request) -> web.Response:
     body = await _json_body(request)
     if " ".join(str(body.get("confirm") or "").split()).lower() != request["member"]["name"].lower():
         raise ApiError(400, "Название зала введено неверно")
+    others = [u for u in await request.app[DB_KEY].owner_ids(gym_id) if u != request["user"].id]
     await request.app[DB_KEY].delete_gym(gym_id)
     log.info("Пользователь %s удалил зал %s", request["user"].id, gym_id)
+    who = request["member"]["staff_name"] or _display_name(request["user"])
+    await _notify(request, others, f"{who} удалил зал «{request['member']['name']}» со всеми данными.")
     return web.json_response({"ok": True})
 
 
@@ -518,7 +572,7 @@ async def renew_athlete(request: web.Request) -> web.Response:
         amount = service.clean_amount(body["amount"])
     else:
         amount = await db.last_amount(gym_id, athlete_id)  # та же сумма, что в прошлый раз
-    result = await db.renew(gym_id, athlete_id, service.today(), amount)
+    result = await db.renew(gym_id, athlete_id, service.today(), amount, force=body.get("force") is True)
     if result is None:
         raise ApiError(404, "Спортсмен не найден")
     payment_id, period_start = result
@@ -835,6 +889,8 @@ def create_app(db: Database, on_gym_created=None, bot_username: str = "bot", sen
     app[SEND_FILE_KEY] = send_file
     app[INVOICE_KEY] = create_invoice
     app[NOTIFY_KEY] = notify
+    app[READ_LIMIT_KEY] = RateLimiter(READ_LIMIT_PER_MIN)
+    app[WRITE_LIMIT_KEY] = RateLimiter(WRITE_LIMIT_PER_MIN)
     app.router.add_get("/", index)
     app.router.add_get("/health", lambda _: web.Response(text="ok"))  # для проверок хостинга
     app.router.add_get("/privacy", privacy)

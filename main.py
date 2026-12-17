@@ -2,7 +2,8 @@
 import asyncio
 import hashlib
 import logging
-from datetime import datetime
+import time as monotonic_clock
+from datetime import datetime, timedelta
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.exceptions import TelegramAPIError
@@ -22,6 +23,7 @@ from aiogram.types import (
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler
 from aiohttp import ClientSession, ClientTimeout, web
 
+import backup
 import service
 from api import create_app
 from config import config
@@ -277,6 +279,12 @@ async def list_gyms_cmd(message: Message) -> None:
     await message.answer(text[:4000] + "\n\n/grant id дней · /free id on|off · /refund user_id charge_id")
 
 
+@router.message(Command("backup"), F.from_user.id.in_(config.admin_ids))
+async def backup_cmd(message: Message) -> None:
+    """Резервная копия базы прямо сейчас (обычно приходит сама раз в день)."""
+    await send_backup([message.from_user.id])
+
+
 @router.message(Command("grant"), F.from_user.id.in_(config.admin_ids))
 async def grant(message: Message, command: CommandObject) -> None:
     """Продлить подписку вручную (оплата наличными, переводом, пилотный зал): /grant 5 30"""
@@ -444,17 +452,32 @@ async def send_file(user_id: int, data: bytes, filename: str, caption: str) -> N
     await bot.send_document(user_id, BufferedInputFile(data, filename=filename), caption=caption)
 
 
-async def check_gym_reminders(gym, now: datetime) -> None:
-    """Всё, что пора отправить по залу: должники сотрудникам, напоминания родителям, подписка."""
+async def check_gym_reminders(gym, now: datetime, buckets=None, done: set | None = None) -> None:
+    """Всё, что пора отправить по залу: должники сотрудникам, напоминания родителям, подписка.
+
+    buckets — расписание зала из памяти (None — прочитать из базы). done — отметки «сегодня уже
+    отправлено» в памяти: по ним база не трогается вовсе. Окончательная отметка всё равно в базе
+    (claim_reminder), так что после перезапуска ничего не уйдёт дважды."""
     today = now.date()
+    if buckets is None:
+        buckets = await reminder_buckets(gym)
+
+    async def claim(key: str) -> bool:
+        mark = (gym["id"], key, today)
+        if done is not None and mark in done:
+            return False
+        claimed = await db.claim_reminder(gym["id"], today, key)
+        if done is not None:
+            done.add(mark)  # только после ответа базы: если она недоступна — попробуем через минуту
+        return claimed
+
     staff_due, client_due = set(), set()
-    for group_id, settings in await reminder_buckets(gym):
-        if reminder_due(now, settings) and await db.claim_reminder(
-                gym["id"], today, _claim_key("last_reminder", group_id)):
+    for group_id, settings in buckets:
+        if reminder_due(now, settings) and await claim(_claim_key("last_reminder", group_id)):
             staff_due.add(group_id)
         # Спортсменам и родителям — каждый день во время напоминаний их группы
         if (gym["client_reminders"] and now.time() >= settings["reminder_time"]
-                and await db.claim_reminder(gym["id"], today, _claim_key("client_reminder", group_id))):
+                and await claim(_claim_key("client_reminder", group_id))):
             client_due.add(group_id)
     if staff_due:
         # Группы с одинаковым временем — одним сообщением
@@ -462,29 +485,110 @@ async def check_gym_reminders(gym, now: datetime) -> None:
         await send_gym_reminder(gym, today, staff_due)
     if client_due:
         await send_client_reminders(gym, today, client_due)
-    if now.time() >= gym["reminder_time"] and await db.claim_reminder(gym["id"], today, "plan_notice"):
+    # Подписка выключена (FREE_ATHLETES=0) — и проверять нечего
+    if config.free_athletes > 0 and now.time() >= gym["reminder_time"] and await claim("plan_notice"):
         await send_plan_notice(gym, today)
+
+
+# Расписание перечитывается из базы, когда его меняют в приложении (db.schedule_changed),
+# и на всякий случай раз в несколько часов
+SCHEDULE_REFRESH = timedelta(hours=6)
 
 
 async def reminders_loop() -> None:
     """Раз в минуту проверяет, не пора ли какому-нибудь залу отправить напоминание.
 
-    Отметка «сегодня уже отправлено» хранится в базе отдельно для каждого зала: если сервис
-    спал или перезапускался, напоминание уйдёт при первом пробуждении в тот же день, ровно один раз.
+    Расписание залов и групп хранится в памяти: база нужна, только когда напоминание действительно
+    пора отправлять. Иначе бесплатная база Neon никогда бы не засыпала и за полмесяца исчерпала
+    бы лимит часов работы. Отметка «сегодня уже отправлено» хранится в базе отдельно для каждого
+    зала и группы: после перезапуска напоминание уйдёт в тот же день ровно один раз.
     """
+    schedule: list[tuple] = []  # [(зал, [(group_id, настройки), …]), …]
+    loaded_at: datetime | None = None
+    done: set = set()
     while True:
         try:
             now = datetime.now(config.tz)
-            for gym in await db.list_gyms():
+            if db.schedule_changed or loaded_at is None or now - loaded_at > SCHEDULE_REFRESH:
+                db.schedule_changed = False  # до чтения: изменение во время чтения не потеряется
+                schedule = [(gym, await reminder_buckets(gym)) for gym in await db.list_gyms()]
+                loaded_at = now
+                done = {d for d in done if d[2] == now.date()}  # вчерашние отметки не нужны
+            for gym, buckets in schedule:
                 try:
-                    await check_gym_reminders(gym, now)
+                    await check_gym_reminders(gym, now, buckets, done)
                 except Exception:
                     # Ошибка в одном зале не должна мешать остальным
                     log.exception("Ошибка напоминания зала %s", gym["id"])
         except Exception:
             # Ошибка (например, база недоступна) не должна останавливать напоминания навсегда
+            db.schedule_changed = True
             log.exception("Ошибка при отправке напоминаний")
         await asyncio.sleep(60)
+
+
+# ---------- резервные копии ----------
+async def send_backup(user_ids) -> None:
+    """Копия всей базы файлом .json.gz. Восстановление: python backup.py restore <файл>."""
+    raw = await backup.dump(db.pool)
+    today = service.today()
+    caption = (f"Резервная копия базы на {service.fmt_date(today)}: {backup.summary(raw)}.\n"
+               "Храните файл — в нём личные данные спортсменов. Восстановление описано в DEPLOY.md.")
+    for user_id in user_ids:
+        try:
+            await send_file(user_id, raw, f"backup_{today.isoformat()}.json.gz", caption)
+        except TelegramAPIError as e:
+            log.warning("Не удалось отправить копию %s: %s", user_id, e)
+
+
+async def backup_loop() -> None:
+    """Раз в день в BACKUP_TIME присылает копию базы владельцам бота. Между отправками база
+    не трогается: цикл просто спит до нужного времени."""
+    while True:
+        now = datetime.now(config.tz)
+        target = now.replace(hour=config.backup_time.hour, minute=config.backup_time.minute,
+                             second=0, microsecond=0)
+        if target <= now:
+            # Время уже прошло: если сегодняшняя копия не ушла (сервис перезапускался) — отправим сейчас
+            try:
+                if await db.claim_reminder(0, now.date(), "backup"):
+                    await send_backup(config.admin_ids)
+            except Exception:
+                log.exception("Не удалось сделать резервную копию")
+            target += timedelta(days=1)
+        await asyncio.sleep(max(60.0, (target - datetime.now(config.tz)).total_seconds()))
+
+
+# ---------- оповещение владельцев бота об ошибках ----------
+class AdminAlertHandler(logging.Handler):
+    """Ошибки из логов — владельцам бота в Telegram, чтобы узнавать о сбоях не от клиентов.
+    Не чаще раза в 10 минут; остальные только считаются."""
+
+    INTERVAL = 600
+
+    def __init__(self) -> None:
+        super().__init__(logging.ERROR)
+        self.last = float("-inf")
+        self.skipped = 0
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        now = monotonic_clock.monotonic()
+        if now - self.last < self.INTERVAL:
+            self.skipped += 1
+            return
+        self.last = now
+        text = f"⚠️ Ошибка в боте: {record.getMessage()}"
+        if record.exc_info and record.exc_info[1] is not None:
+            text += f"\n{type(record.exc_info[1]).__name__}: {record.exc_info[1]}"
+        if self.skipped:
+            text += f"\n\nЕщё ошибок до этого: {self.skipped}."
+            self.skipped = 0
+        text += "\nПодробности — в логах Render."
+        loop.create_task(notify_users(config.admin_ids, text[:3500]))
 
 
 async def keep_alive_loop() -> None:
@@ -576,7 +680,12 @@ async def main() -> None:
              config.web_host, config.web_port, config.webapp_url or "не задан")
 
     await setup_bot_ui()
+    if config.admin_ids:
+        logging.getLogger().addHandler(AdminAlertHandler())
     reminders = asyncio.create_task(reminders_loop())
+    backups = None
+    if config.backup_time is not None and config.admin_ids:
+        backups = asyncio.create_task(backup_loop())
     keep_alive = None
     if config.use_webhook and config.keep_alive_minutes > 0:
         keep_alive = asyncio.create_task(keep_alive_loop())
@@ -597,6 +706,8 @@ async def main() -> None:
             await dp.start_polling(bot)
     finally:
         reminders.cancel()
+        if backups is not None:
+            backups.cancel()
         if keep_alive is not None:
             keep_alive.cancel()
         await runner.cleanup()

@@ -99,6 +99,16 @@ def athlete_status(a, on: date) -> PaymentStatus:
     return payment_status(a["last_payment"], on, get("freezes", ()) or ())
 
 
+class NeedsConfirm(Exception):
+    """Действие допустимо, но похоже на ошибку — приложение спросит подтверждение и повторит с force."""
+
+
+# «Оплатил» спрашивает подтверждение, если оплату этого спортсмена отметили меньше столько минут
+# назад или уже оплачено больше чем на столько дней вперёд
+RECENT_PAYMENT_MINUTES = 10
+PAID_AHEAD_DAYS = 7
+
+
 # Если спортсмен не платил дольше этого срока (вернулся после перерыва), новый месяц
 # считается со дня оплаты, а не продолжает старый цикл
 RESTART_AFTER_DAYS = 14
@@ -318,43 +328,69 @@ def fmt_date(d: date | None) -> str:
     return d.strftime("%d.%m.%Y") if d else "—"
 
 
+def _days(n: int) -> str:
+    """1 день, 2 дня, 5 дней."""
+    n = abs(n)
+    if n % 10 == 1 and n % 100 != 11:
+        word = "день"
+    elif 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        word = "дня"
+    else:
+        word = "дней"
+    return f"{n} {word}"
+
+
+NO_GROUP = "Без группы"
+REMINDER_MAX_CHARS = 3800  # лимит сообщения Telegram — 4096
+
+
 def build_reminder_text(athletes, on: date) -> str | None:
-    """Текст напоминания для администратора или None, если всё оплачено."""
-    overdue, soon, never = [], [], []
+    """Текст напоминания для сотрудников или None, если всё оплачено.
+
+    По группам: под названием группы — спортсмены, у каждого в скобках дни
+    (сколько просрочено или сколько осталось). Сначала самые большие долги."""
+    groups: dict[str, list[tuple[int, int, str]]] = {}
+    counts = {"overdue": 0, "soon": 0, "none": 0}
     for a in athletes:
         # Замороженные (code 'frozen') в напоминание не попадают
         st = athlete_status(a, on)
-        group = a.get("group_name")  # есть и у asyncpg.Record, и у dict
-        name = f"{a['full_name']} ({group})" if group else a["full_name"]
         if st.code == "overdue":
-            overdue.append((name, -st.days_left))
+            line = (0, st.days_left, f"🔴 {a['full_name']} (долг {_days(-st.days_left)})")
         elif st.code == "soon":
-            soon.append((name, st.days_left))
+            left = "сегодня последний день" if st.days_left == 0 else f"осталось {_days(st.days_left)}"
+            line = (1, st.days_left, f"🟡 {a['full_name']} ({left})")
         elif st.code == "none":
-            never.append(name)
+            line = (2, 0, f"⚪ {a['full_name']} (ни одной оплаты)")
+        else:
+            continue
+        counts[st.code] += 1
+        groups.setdefault(a.get("group_name") or NO_GROUP, []).append(line)  # .get есть и у Record
 
-    if not (overdue or soon or never):
+    if not groups:
         return None
 
-    def section(title: str, lines: list[str], limit: int = 25) -> str:
-        shown = lines[:limit]
-        rest = len(lines) - len(shown)
-        text = f"{title} ({len(lines)}):\n" + "\n".join(f"• {line}" for line in shown)
-        if rest:
-            text += f"\n… и ещё {rest}"
-        return text
+    summary = []
+    if counts["overdue"]:
+        summary.append(f"🔴 должников: {counts['overdue']}")
+    if counts["soon"]:
+        summary.append(f"🟡 скоро платить: {counts['soon']}")
+    if counts["none"]:
+        summary.append(f"⚪ без оплат: {counts['none']}")
+    text = f"🔔 Проверка оплат на {fmt_date(on)}\n" + ", ".join(summary)
 
-    parts = [f"🔔 Проверка оплат на {fmt_date(on)}"]
-    if overdue:
-        overdue.sort(key=lambda x: -x[1])
-        parts.append(section("🔴 Просрочено", [f"{n} — {d} дн." for n, d in overdue]))
-    if soon:
-        soon.sort(key=lambda x: x[1])
-        parts.append(section("🟡 Скоро заканчивается",
-                             [f"{n} — {'сегодня' if d == 0 else f'через {d} дн.'}" for n, d in soon]))
-    if never:
-        parts.append(section("⚪ Нет ни одной оплаты", never))
-    return "\n\n".join(parts)
+    # Группы по алфавиту, «Без группы» — в конце
+    order = sorted(groups, key=lambda g: (g == NO_GROUP, g.lower()))
+    left_out = 0
+    for name in order:
+        lines = [line for _, _, line in sorted(groups[name])]
+        block = f"\n\n{name}:\n" + "\n".join(f"   {line}" for line in lines)
+        if left_out or len(text) + len(block) > REMINDER_MAX_CHARS:
+            left_out += len(lines)
+            continue
+        text += block
+    if left_out:
+        text += f"\n\n… и ещё {left_out} — полный список в приложении"
+    return text
 
 
 # ---------- напоминания спортсменам и родителям ----------

@@ -39,6 +39,10 @@ def _sheet(wb: Workbook, title: str, headers: list[str], rows, widths: list[int]
         for cell in row:
             if isinstance(cell.value, (int, float)) and not isinstance(cell.value, bool):
                 cell.alignment = Alignment(horizontal="right")
+            elif cell.data_type == "f":
+                # ФИО или группа вида «=HYPERLINK(…)» — это текст, а не формула: иначе любой,
+                # кто вводит данные, мог бы подсунуть формулу в Excel владельца
+                cell.data_type = "s"
     ws.freeze_panes = "A2"
     ws.auto_filter.ref = ws.dimensions
     return ws

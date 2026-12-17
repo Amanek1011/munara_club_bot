@@ -581,7 +581,15 @@ async function renderDetail(id) {
   } else {
     setMain(`Оплатил · до ${fmtDate(a.renew_until)}`, () => runMain(async () => {
       try {
-        const res = await api("POST", `/api/athletes/${id}/renew`, {});
+        let res;
+        try {
+          res = await api("POST", `/api/athletes/${id}/renew`, {});
+        } catch (e) {
+          // Оплату только что уже отметили или месяц оплачен далеко вперёд — переспрашиваем
+          if (e.status !== 409 || !e.data?.confirm) throw e;
+          if (!await confirmDialog(e.message)) return;
+          res = await api("POST", `/api/athletes/${id}/renew`, { force: true });
+        }
         haptic("success");
         await refresh();
         toast(`Оплачено до ${fmtDate(res.paid_until)}`, {

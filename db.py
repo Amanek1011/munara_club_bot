@@ -21,6 +21,7 @@ ID спортсменов стабильны и никогда не перену
 _sync_last_payment() в той же транзакции. Срок «оплачено до» = last_payment + 1 месяц
 + дни заморозок этого месяца (таблица freezes, расчёт в service.paid_until).
 """
+import functools
 import logging
 import secrets
 from dataclasses import dataclass
@@ -277,14 +278,33 @@ class GymSettings:
     reminder_days: tuple[int, ...] = (0, 2, 4)
 
 
+def _changes_schedule(method):
+    """Метод меняет залы, группы или их напоминания — цикл напоминаний перечитает расписание."""
+    @functools.wraps(method)
+    async def wrapper(self, *args, **kwargs):
+        try:
+            return await method(self, *args, **kwargs)
+        finally:
+            self.schedule_changed = True
+    return wrapper
+
+
+
 class Database:
     def __init__(self, **connect_params):
         """connect_params — то, что принимает asyncpg: dsn=… или user/password/database/host/port."""
         self._params = connect_params
         self.pool: asyncpg.Pool | None = None
+        # Напоминания держат расписание залов и групп в памяти, чтобы не опрашивать базу
+        # каждую минуту (бесплатный Neon засыпает через 5 минут тишины и считает часы работы).
+        # Методы, меняющие расписание, поднимают этот флаг — цикл напоминаний перечитает базу.
+        self.schedule_changed = True
 
     async def connect(self) -> None:
-        self.pool = await asyncpg.create_pool(**self._params, min_size=1, max_size=5)
+        # min_size=0 и короткая жизнь простаивающих соединений: открытое соединение не мешает
+        # базе уснуть, но после сна его всё равно оборвут — лучше закрыть самим и открыть новое
+        self.pool = await asyncpg.create_pool(**self._params, min_size=0, max_size=5,
+                                              max_inactive_connection_lifetime=60)
 
     async def disconnect(self) -> None:
         if self.pool is not None:
@@ -367,6 +387,7 @@ class Database:
             user_id, gym_id,
         )
 
+    @_changes_schedule
     async def create_gym(self, user_id: int, name: str, settings: GymSettings,
                          staff_name: str | None = None, free_forever: bool = False) -> int:
         """Создаёт зал, пользователь становится владельцем, и зал сразу становится текущим."""
@@ -379,6 +400,7 @@ class Database:
             await self._set_active(conn, user_id, gym_id)
             return gym_id
 
+    @_changes_schedule
     async def update_gym(self, gym_id: int, name: str, currency: str, reminder_time: time,
                          reminder_days: list[int], client_reminders: bool = True) -> None:
         await self.pool.execute(
@@ -542,6 +564,7 @@ class Database:
         )
 
     # ---------- подписка зала ----------
+    @_changes_schedule
     async def extend_plan(self, gym_id: int, days: int, today: date, *, source: str, user_id: int | None,
                           stars: int | None = None, charge_id: str | None = None) -> date | None:
         """Продлевает подписку на days дней от сегодня или от конца текущей. None — зала нет
@@ -566,6 +589,7 @@ class Database:
             await conn.execute("UPDATE gyms SET plan_until = $2 WHERE id = $1", gym_id, until)
             return until
 
+    @_changes_schedule
     async def set_free_forever(self, gym_id: int, value: bool) -> bool:
         result = await self.pool.execute("UPDATE gyms SET free_forever = $2 WHERE id = $1", gym_id, value)
         return result != "UPDATE 0"
@@ -573,6 +597,7 @@ class Database:
     async def get_gym(self, gym_id: int) -> asyncpg.Record | None:
         return await self.pool.fetchrow(f"SELECT {GYM_COLUMNS} FROM gyms g WHERE g.id = $1", gym_id)
 
+    @_changes_schedule
     async def delete_gym(self, gym_id: int) -> bool:
         """Удаляет зал со всеми данными: спортсменами, оплатами, сотрудниками, журналом."""
         result = await self.pool.execute("DELETE FROM gyms WHERE id = $1", gym_id)
@@ -615,6 +640,7 @@ class Database:
             "SELECT 1 FROM groups WHERE group_id = $1 AND gym_id = $2 AND status = 'active'", group_id, gym_id
         ))
 
+    @_changes_schedule
     async def add_group(self, gym_id: int, name: str, requested_by: int | None = None,
                         reminder_time: time | None = None, reminder_days: list[int] | None = None) -> int | None:
         """None — группа с таким названием уже есть. requested_by — тренер: группа ждёт подтверждения
@@ -636,6 +662,7 @@ class Database:
         except asyncpg.UniqueViolationError:
             return None
 
+    @_changes_schedule
     async def approve_group(self, gym_id: int, group_id: int) -> asyncpg.Record | str | None:
         """Подтверждает группу тренера и сразу закрепляет её за ним.
         None — такой заявки нет; 'exists' — группа с таким названием уже есть."""
@@ -667,6 +694,7 @@ class Database:
             group_id, gym_id,
         )
 
+    @_changes_schedule
     async def rename_group(self, gym_id: int, group_id: int, name: str) -> bool | None:
         """True — переименовано, False — группы нет, None — название занято."""
         try:
@@ -677,6 +705,7 @@ class Database:
             return None
         return result != "UPDATE 0"
 
+    @_changes_schedule
     async def set_group_reminders(self, gym_id: int, group_id: int, reminder_time: time,
                                   reminder_days: list[int]) -> bool:
         result = await self.pool.execute(
@@ -686,6 +715,7 @@ class Database:
         )
         return result != "UPDATE 0"
 
+    @_changes_schedule
     async def delete_group(self, gym_id: int, group_id: int) -> bool:
         # Спортсмены группы не удаляются: group_id станет NULL (ON DELETE SET NULL)
         async with self.pool.acquire() as conn, conn.transaction():
@@ -820,7 +850,7 @@ class Database:
         return payment_id
 
     async def renew(
-        self, gym_id: int, athlete_id: int, today: date, amount: Decimal | None,
+        self, gym_id: int, athlete_id: int, today: date, amount: Decimal | None, *, force: bool = True,
     ) -> tuple[int, date] | None:
         """Продлевает оплату на месяц, не сбивая дату: новый период начинается там,
         где закончился прошлый. Если оплат не было или спортсмен вернулся после долгого
@@ -828,6 +858,8 @@ class Database:
 
         Возвращает (id оплаты, начало нового периода) или None, если спортсмена нет.
         Блокировка строки спортсмена не даёт двум одновременным нажатиям получить один период.
+        force=False — сначала спросить (service.NeedsConfirm), если оплату только что уже отметили
+        (например, тренер и администратор приняли одни и те же деньги) или месяц оплачен далеко вперёд.
         """
         async with self.pool.acquire() as conn, conn.transaction():
             row = await self._lock_athlete(conn, gym_id, athlete_id)
@@ -841,7 +873,26 @@ class Database:
                 if any(f.is_active(today) for f in freezes):
                     raise service.ValidationError("Абонемент заморожен — сначала разморозьте его")
                 # Новый месяц начинается там, где кончился прошлый (с учётом заморозок)
-                period_start = service.renew_start(service.paid_until(last, freezes, today), today)
+                until = service.paid_until(last, freezes, today)
+                period_start = service.renew_start(until, today)
+                if not force:
+                    new_until = service.add_months(period_start, service.PAID_MONTHS)
+                    recent = await conn.fetchval(
+                        # Только оплаты, внесённые сегодня: добавление спортсмена с прошлой датой
+                        # оплаты — не повод переспрашивать
+                        """SELECT created_at FROM payments WHERE athlete_id = $1 AND kind = 'month'
+                           AND paid_on = $3 AND created_at > now() - make_interval(mins => $2)
+                           ORDER BY created_at DESC LIMIT 1""",
+                        athlete_id, service.RECENT_PAYMENT_MINUTES, today,
+                    )
+                    if recent is not None:
+                        raise service.NeedsConfirm(
+                            f"Оплату уже отметили только что — оплачено до {service.fmt_date(until)}. "
+                            f"Отметить ещё один месяц (до {service.fmt_date(new_until)})?")
+                    if until is not None and (until - today).days > service.PAID_AHEAD_DAYS:
+                        raise service.NeedsConfirm(
+                            f"Уже оплачено до {service.fmt_date(until)}. "
+                            f"Отметить ещё один месяц заранее (до {service.fmt_date(new_until)})?")
             payment_id = await conn.fetchval(
                 """INSERT INTO payments (athlete_id, paid_on, period_start, amount)
                    VALUES ($1, $2, $3, $4) RETURNING id""",

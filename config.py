@@ -63,6 +63,8 @@ class Config:
     # Раз в столько минут сервис сам заходит на свой публичный адрес (/health), чтобы бесплатный
     # Render не усыплял его через 15 минут без запросов. 0 — выключено. Работает только в режиме webhook.
     keep_alive_minutes: int
+    # Во сколько (по TIMEZONE) бот присылает владельцам бота резервную копию базы; None — не присылать
+    backup_time: time | None
 
     tz: ZoneInfo
     # Настройки по умолчанию для новых залов (каждый зал потом меняет их у себя)
@@ -78,6 +80,13 @@ class Config:
     plan_days: int
     # Контакт для вопросов по оплате и данным (/paysupport, политика конфиденциальности), например @username
     support_contact: str
+
+
+def _parse_backup_time(raw: str) -> time | None:
+    raw = raw.strip().lower()
+    if raw in ("", "0", "off", "no", "нет"):
+        return None
+    return _parse_time(raw)
 
 
 def _db_params() -> dict:
@@ -125,6 +134,7 @@ def load_config() -> Config:
         plan_days=int(os.getenv("PLAN_DAYS", "30")),
         support_contact=os.getenv("SUPPORT_CONTACT", "").strip(),
         keep_alive_minutes=max(0, int(os.getenv("KEEP_ALIVE_MINUTES", "10"))),
+        backup_time=_parse_backup_time(os.getenv("BACKUP_TIME", "03:00")),
     )
 
 

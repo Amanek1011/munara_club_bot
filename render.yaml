@@ -26,6 +26,8 @@ services:
         value: сом
       - key: KEEP_ALIVE_MINUTES # самопинг, чтобы бесплатный Render не засыпал; 0 — выключить
         value: "10"
+      - key: BACKUP_TIME      # ежедневная копия базы владельцам бота; off — выключить
+        value: "03:00"
       - key: FREE_ATHLETES    # бесплатно до стольких спортсменов; 0 — подписка выключена
         value: "0"
       - key: PLAN_PRICE_STARS # цена подписки в звёздах Telegram
