@@ -15,7 +15,17 @@ MAX_NAME_LEN = 100
 
 
 class ValidationError(ValueError):
-    """Ошибка ввода, текст показывается пользователю."""
+    """Ошибка ввода, текст показывается пользователю. Текст — шаблон с подстановками {…}: сервер
+    переводит его на язык пользователя (см. i18n.tr), str(e) — готовый русский текст."""
+
+    def __init__(self, template: str, **kw):
+        super().__init__(template.format(**kw) if kw else template)
+        self.template, self.kw = template, kw
+
+
+def _L(text: str):
+    from i18n import L
+    return L(text)
 
 
 def today() -> date:
@@ -99,7 +109,7 @@ def athlete_status(a, on: date) -> PaymentStatus:
     return payment_status(a["last_payment"], on, get("freezes", ()) or ())
 
 
-class NeedsConfirm(Exception):
+class NeedsConfirm(ValidationError):
     """Действие допустимо, но похоже на ошибку — приложение спросит подтверждение и повторит с force."""
 
 
@@ -134,12 +144,14 @@ def check_new_freeze(start: date, end: date | None, last_payment: date | None, f
         if end <= start:
             raise ValidationError("Дата возвращения должна быть позже начала заморозки")
         if (end - start).days > MAX_FREEZE_DAYS:
-            raise ValidationError(f"Заморозка не может быть дольше {MAX_FREEZE_DAYS} дней")
+            raise ValidationError("Заморозка не может быть дольше {n} дней", n=MAX_FREEZE_DAYS)
     if start < last_payment:
-        raise ValidationError(f"Заморозка должна начинаться не раньше начала оплаченного месяца ({fmt_date(last_payment)})")
+        raise ValidationError("Заморозка должна начинаться не раньше начала оплаченного месяца ({date})",
+                              date=fmt_date(last_payment))
     until = paid_until(last_payment, freezes, on)
     if start > until:
-        raise ValidationError(f"Абонемент закончился {fmt_date(until)} — заморозить можно только оплаченный период")
+        raise ValidationError("Абонемент закончился {date} — заморозить можно только оплаченный период",
+                              date=fmt_date(until))
     for f in freezes:
         if f.start < last_payment:
             continue
@@ -157,7 +169,7 @@ def clean_name(value) -> str:
     if len(name) < 2:
         raise ValidationError("ФИО слишком короткое")
     if len(name) > MAX_NAME_LEN:
-        raise ValidationError(f"ФИО длиннее {MAX_NAME_LEN} символов")
+        raise ValidationError("ФИО длиннее {n} символов", n=MAX_NAME_LEN)
     return name
 
 
@@ -165,12 +177,12 @@ def parse_date(value, field: str, *, required: bool = True) -> date | None:
     """Принимает дату в формате ISO (ГГГГ-ММ-ДД), как её отдаёт <input type=date>."""
     if value in (None, ""):
         if required:
-            raise ValidationError(f"Укажите {field}")
+            raise ValidationError("Укажите {field}", field=_L(field))
         return None
     try:
         return date.fromisoformat(value)
     except (TypeError, ValueError):
-        raise ValidationError(f"Неверная {field}")
+        raise ValidationError("Неверная {field}", field=_L(field))
 
 
 def clean_birth_date(value) -> date | None:
@@ -207,7 +219,7 @@ def clean_group_name(value) -> str:
     if not name:
         raise ValidationError("Введите название группы")
     if len(name) > MAX_GROUP_LEN:
-        raise ValidationError(f"Название длиннее {MAX_GROUP_LEN} символов")
+        raise ValidationError("Название длиннее {n} символов", n=MAX_GROUP_LEN)
     return name
 
 
@@ -283,7 +295,7 @@ def clean_gym_name(value) -> str:
     if len(name) < 2:
         raise ValidationError("Название зала слишком короткое")
     if len(name) > MAX_GYM_LEN:
-        raise ValidationError(f"Название длиннее {MAX_GYM_LEN} символов")
+        raise ValidationError("Название длиннее {n} символов", n=MAX_GYM_LEN)
     return name
 
 
@@ -305,10 +317,11 @@ def clean_time(value) -> time:
 WEEKDAY_SHORT = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
 
 
-def weekdays_text(days) -> str:
+def weekdays_text(days, lang: str = "ru") -> str:
     """[0, 2, 4] → «Пн, Ср, Пт»; все семь дней → «каждый день»."""
+    from i18n import tr
     days = sorted(set(days))
-    return "каждый день" if len(days) == 7 else ", ".join(WEEKDAY_SHORT[d] for d in days)
+    return tr(lang, "каждый день") if len(days) == 7 else ", ".join(tr(lang, WEEKDAY_SHORT[d]) for d in days)
 
 
 def clean_weekdays(value) -> list[int]:
@@ -328,9 +341,11 @@ def fmt_date(d: date | None) -> str:
     return d.strftime("%d.%m.%Y") if d else "—"
 
 
-def _days(n: int) -> str:
-    """1 день, 2 дня, 5 дней."""
+def _days(n: int, lang: str = "ru") -> str:
+    """1 день, 2 дня, 5 дней (по-кыргызски — «5 күн»)."""
     n = abs(n)
+    if lang == "ky":
+        return f"{n} күн"
     if n % 10 == 1 and n % 100 != 11:
         word = "день"
     elif 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
@@ -344,23 +359,25 @@ NO_GROUP = "Без группы"
 REMINDER_MAX_CHARS = 3800  # лимит сообщения Telegram — 4096
 
 
-def build_reminder_text(athletes, on: date) -> str | None:
+def build_reminder_text(athletes, on: date, lang: str = "ru") -> str | None:
     """Текст напоминания для сотрудников или None, если всё оплачено.
 
     По группам: под названием группы — спортсмены, у каждого в скобках дни
     (сколько просрочено или сколько осталось). Сначала самые большие долги."""
+    from i18n import tr
     groups: dict[str, list[tuple[int, int, str]]] = {}
     counts = {"overdue": 0, "soon": 0, "none": 0}
     for a in athletes:
         # Замороженные (code 'frozen') в напоминание не попадают
         st = athlete_status(a, on)
         if st.code == "overdue":
-            line = (0, st.days_left, f"🔴 {a['full_name']} (долг {_days(-st.days_left)})")
+            line = (0, st.days_left, f"🔴 {a['full_name']} ({tr(lang, 'долг {days}', days=_days(-st.days_left, lang))})")
         elif st.code == "soon":
-            left = "сегодня последний день" if st.days_left == 0 else f"осталось {_days(st.days_left)}"
+            left = (tr(lang, "сегодня последний день") if st.days_left == 0
+                    else tr(lang, "осталось {days}", days=_days(st.days_left, lang)))
             line = (1, st.days_left, f"🟡 {a['full_name']} ({left})")
         elif st.code == "none":
-            line = (2, 0, f"⚪ {a['full_name']} (ни одной оплаты)")
+            line = (2, 0, f"⚪ {a['full_name']} ({tr(lang, 'ни одной оплаты')})")
         else:
             continue
         counts[st.code] += 1
@@ -371,25 +388,26 @@ def build_reminder_text(athletes, on: date) -> str | None:
 
     summary = []
     if counts["overdue"]:
-        summary.append(f"🔴 должников: {counts['overdue']}")
+        summary.append(tr(lang, "🔴 должников: {n}", n=counts["overdue"]))
     if counts["soon"]:
-        summary.append(f"🟡 скоро платить: {counts['soon']}")
+        summary.append(tr(lang, "🟡 скоро платить: {n}", n=counts["soon"]))
     if counts["none"]:
-        summary.append(f"⚪ без оплат: {counts['none']}")
-    text = f"🔔 Проверка оплат на {fmt_date(on)}\n" + ", ".join(summary)
+        summary.append(tr(lang, "⚪ без оплат: {n}", n=counts["none"]))
+    text = tr(lang, "🔔 Проверка оплат на {date}", date=fmt_date(on)) + "\n" + ", ".join(summary)
 
     # Группы по алфавиту, «Без группы» — в конце
     order = sorted(groups, key=lambda g: (g == NO_GROUP, g.lower()))
     left_out = 0
     for name in order:
         lines = [line for _, _, line in sorted(groups[name])]
-        block = f"\n\n{name}:\n" + "\n".join(f"   {line}" for line in lines)
+        title = tr(lang, NO_GROUP) if name == NO_GROUP else name
+        block = f"\n\n{title}:\n" + "\n".join(f"   {line}" for line in lines)
         if left_out or len(text) + len(block) > REMINDER_MAX_CHARS:
             left_out += len(lines)
             continue
         text += block
     if left_out:
-        text += f"\n\n… и ещё {left_out} — полный список в приложении"
+        text += "\n\n" + tr(lang, "… и ещё {n} — полный список в приложении", n=left_out)
     return text
 
 
@@ -397,26 +415,28 @@ def build_reminder_text(athletes, on: date) -> str | None:
 CLIENT_WARN_DAYS = 3
 
 
-def client_notice(a, on: date) -> tuple[str, str] | None:
+def client_notice(a, on: date, lang: str = "ru") -> tuple[str, str] | None:
     """Какое напоминание отправить спортсмену (или родителям): (ключ, текст) или None.
 
     Ключ привязан к текущему периоду, поэтому каждое напоминание уходит один раз:
     за 3 дня до конца и в день окончания/после него."""
+    from i18n import tr
     st = athlete_status(a, on)
     name = a["full_name"]
-    gym = a.get("gym_name") or "зале"
+    gym = a.get("gym_name") or ""
     if st.code in ("none", "frozen", "ok"):
         return None
     if st.code == "overdue":
         return (f"over:{st.paid_until}",
-                f"{name}: абонемент в «{gym}» закончился {fmt_date(st.paid_until)}. "
-                "Пожалуйста, оплатите следующий месяц.")
+                tr(lang, "{name}: абонемент в «{gym}» закончился {date}. Пожалуйста, оплатите следующий месяц.",
+                   name=name, gym=gym, date=fmt_date(st.paid_until)))
     # soon
     if st.days_left is not None and st.days_left <= CLIENT_WARN_DAYS:
-        when = "сегодня последний день" if st.days_left == 0 else f"осталось дней: {st.days_left}"
+        when = (tr(lang, "сегодня последний день") if st.days_left == 0
+                else tr(lang, "осталось дней: {n}", n=st.days_left))
         return (f"soon:{st.paid_until}",
-                f"{name}: абонемент в «{gym}» оплачен до {fmt_date(st.paid_until)} — {when}. "
-                "Не забудьте продлить.")
+                tr(lang, "{name}: абонемент в «{gym}» оплачен до {date} — {when}. Не забудьте продлить.",
+                   name=name, gym=gym, date=fmt_date(st.paid_until), when=when))
     return None
 
 

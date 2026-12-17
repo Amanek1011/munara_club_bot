@@ -36,3 +36,7 @@ services:
         value: "30"
       - key: SUPPORT_CONTACT  # ваш контакт для /paysupport и политики, например @username
         sync: false
+      - key: DEV_TELEGRAM     # техподдержка в приложении и боте: Telegram без @
+        value: "Maniabek"
+      - key: DEV_WHATSAPP     # техподдержка: WhatsApp с кодом страны
+        value: "996702006028"

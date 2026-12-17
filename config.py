@@ -80,6 +80,18 @@ class Config:
     plan_days: int
     # Контакт для вопросов по оплате и данным (/paysupport, политика конфиденциальности), например @username
     support_contact: str
+    # Техподдержка (разработчик): Telegram без @ и WhatsApp цифрами с кодом страны — показываются
+    # в приложении, в /start и /help
+    dev_telegram: str
+    dev_whatsapp: str
+
+
+def _digits(raw: str) -> str:
+    """Номер WhatsApp для ссылки wa.me: только цифры, местный 0702… → 996702…"""
+    digits = "".join(ch for ch in raw if ch.isdigit())
+    if digits.startswith("0") and len(digits) == 10:
+        digits = "996" + digits[1:]
+    return digits
 
 
 def _parse_backup_time(raw: str) -> time | None:
@@ -133,6 +145,8 @@ def load_config() -> Config:
         plan_price_stars=int(os.getenv("PLAN_PRICE_STARS", "350")),
         plan_days=int(os.getenv("PLAN_DAYS", "30")),
         support_contact=os.getenv("SUPPORT_CONTACT", "").strip(),
+        dev_telegram=os.getenv("DEV_TELEGRAM", "Maniabek").strip().lstrip("@"),
+        dev_whatsapp=_digits(os.getenv("DEV_WHATSAPP", "996702006028")),
         keep_alive_minutes=max(0, int(os.getenv("KEEP_ALIVE_MINUTES", "10"))),
         backup_time=_parse_backup_time(os.getenv("BACKUP_TIME", "03:00")),
     )

@@ -262,3 +262,25 @@ body.has-main .toast { bottom: calc(76px + env(safe-area-inset-bottom)); }
 
 /* ---------- заявки на группы ---------- */
 .remove.ok { color: var(--green); }
+
+/* ---------- кабинет разработчика, языки, поддержка ---------- */
+.field textarea {
+  display: block; width: 100%; border: 0; background: transparent; outline: none; resize: vertical;
+  padding: 2px 0; font: inherit; font-size: 16px; min-height: 120px; color: var(--text);
+}
+.tag {
+  display: inline-block; font-size: 12px; padding: 1px 7px; border-radius: 999px; margin-left: 6px;
+  background: var(--sep); color: var(--hint); vertical-align: 2px;
+}
+.tag.warn { background: rgb(255 159 10 / .18); color: #c77700; }
+.tag.bad { background: rgb(255 59 48 / .15); color: var(--danger); }
+.stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 12px; }
+.stat { background: var(--card); border-radius: var(--radius); padding: 10px; text-align: center; }
+.stat b { display: block; font-size: 20px; }
+.stat span { font-size: 12px; color: var(--hint); }
+.lang-row { display: flex; gap: 8px; margin-bottom: 12px; }
+.lang-row .preset { flex: 1; }
+.lang-row .preset.active { background: var(--accent); color: var(--accent-text); }
+.role-card { padding: 10px 0; }
+.role-card + .role-card { border-top: 1px solid var(--sep); }
+.role-card b { display: block; margin-bottom: 2px; }

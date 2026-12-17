@@ -28,6 +28,7 @@ import service
 from api import create_app
 from config import config
 from db import Database, GymSettings
+from i18n import L, lang_from_telegram, tr
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("bot")
@@ -39,11 +40,11 @@ db = Database(**config.db_params)
 router = Router(name="main")
 
 
-def app_keyboard(text: str = "Открыть приложение") -> InlineKeyboardMarkup | None:
+def app_keyboard(text: str = "Открыть приложение", lang: str = "ru") -> InlineKeyboardMarkup | None:
     if not config.webapp_url:
         return None
     return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text=text, web_app=WebAppInfo(url=config.webapp_url))
+        InlineKeyboardButton(text=tr(lang, text), web_app=WebAppInfo(url=config.webapp_url))
     ]])
 
 
@@ -58,51 +59,89 @@ def display_name(user) -> str:
     return name[:100]
 
 
+async def user_lang(user) -> str:
+    """Язык человека: выбранный в приложении (/lang), иначе — по языку его Telegram."""
+    return await db.get_lang(user.id) or lang_from_telegram(getattr(user, "language_code", None))
+
+
+def support_text(lang: str) -> str:
+    """Контакты техподдержки (разработчика)."""
+    lines = []
+    if config.dev_telegram:
+        lines.append(f"Telegram: @{config.dev_telegram}")
+    if config.dev_whatsapp:
+        lines.append(f"WhatsApp: +{config.dev_whatsapp} (wa.me/{config.dev_whatsapp})")
+    return tr(lang, "Техподдержка") + ":\n" + "\n".join(lines) if lines else ""
+
+
+ROLE_ABOUT = {
+    "owner": "Владелец — всё в своём зале: доход, настройки, группы, тренеры и администраторы, журнал и Excel. "
+             "Новых сотрудников подтверждает техподдержка.",
+    "admin": "Администратор — отмечает оплаты и замораживает абонементы.",
+    "trainer": "Тренер — спортсмены своих групп: добавляет, изменяет и удаляет, отмечает оплаты и заморозки, "
+               "настраивает напоминания своих групп, видит журнал и выгружает Excel своих групп. "
+               "Новую группу или удаление группы подтверждает владелец.",
+}
+
+
 @router.message(CommandStart(deep_link=True, magic=F.args.startswith("inv_")))
 async def join_by_invite(message: Message, command: CommandObject) -> None:
     """Сотрудник открыл ссылку-приглашение t.me/<бот>?start=inv_<token>."""
     user = message.from_user
-    status, data = await db.accept_invite(command.args[4:], user.id, display_name(user))
+    lang = await user_lang(user)
+    status, data = await db.accept_invite(command.args[4:], user.id, display_name(user), developers=config.admin_ids)
     if status == "member":
-        await message.answer(f"Вы уже работаете в зале «{data['gym_name']}».", reply_markup=app_keyboard())
+        await message.answer(tr(lang, "Вы уже есть в зале «{gym}».", gym=data["gym_name"]),
+                             reply_markup=app_keyboard(lang=lang))
         return
     if status == "invalid":
-        await message.answer(
-            "Ссылка-приглашение недействительна: она уже использована, отозвана или истекла (действует 7 дней). "
-            "Попросите владельца зала прислать новую."
-        )
+        await message.answer(tr(lang, "Ссылка-приглашение недействительна: она уже использована, отозвана или "
+                                      "истекла (действует 7 дней). Попросите владельца зала прислать новую."))
         return
-    role = service.ROLE_NAMES[data["role"]]
+    role = L(service.ROLE_NAMES[data["role"]])
+    if data["pending"]:
+        await message.answer(
+            tr(lang, "Заявка принята: {role} в зале «{gym}». Доступ откроется после подтверждения техподдержкой — "
+                     "бот сообщит.", role=role, gym=data["gym_name"])
+            + "\n\n" + tr(lang, ROLE_ABOUT[data["role"]]))
+        await notify_users(config.admin_ids,
+                           "{name} (ID {user_id}) принял приглашение в зал «{gym}» как {role}. "
+                           "Подтвердите в кабинете разработчика.",
+                           name=display_name(user), user_id=user.id, gym=data["gym_name"], role=role)
+        await notify_users([u for u in await db.owner_ids(data["gym_id"]) if u not in config.admin_ids],
+                           "{name} принял приглашение ({role}) — ждёт подтверждения техподдержкой.",
+                           name=display_name(user), role=role)
+        return
     many = len(await db.list_memberships(user.id)) > 1
     await message.answer(
-        f"Готово! Вы — {role} в зале «{data['gym_name']}».\n"
-        + ("Другие ваши залы переключаются в приложении: Настройки → Мои залы.\n" if many else "")
-        + "Откройте приложение:",
-        reply_markup=app_keyboard(),
+        tr(lang, "Готово! Вы — {role} в зале «{gym}».", role=role, gym=data["gym_name"]) + "\n"
+        + tr(lang, ROLE_ABOUT[data["role"]]) + "\n"
+        + (tr(lang, "Другие ваши залы переключаются в приложении: Настройки → Мои залы.") + "\n" if many else "")
+        + tr(lang, "Откройте приложение:"),
+        reply_markup=app_keyboard(lang=lang),
     )
-    for owner_id in await db.owner_ids(data["gym_id"]):
-        try:
-            await bot.send_message(owner_id, f"{display_name(user)} присоединился к залу как {role}.")
-        except TelegramAPIError as e:
-            log.warning("Не удалось уведомить владельца %s: %s", owner_id, e)
+    await notify_users([u for u in await db.owner_ids(data["gym_id"]) if u not in config.admin_ids],
+                       "{name} присоединился к залу как {role}.", name=display_name(user), role=role)
 
 
 @router.message(CommandStart(deep_link=True, magic=F.args.startswith("cl_")))
 async def subscribe_client(message: Message, command: CommandObject) -> None:
     """Спортсмен или родитель открыл ссылку t.me/<бот>?start=cl_<token> — подписка на напоминания."""
     user = message.from_user
+    lang = await user_lang(user)
     row = await db.link_client(command.args[3:], user.id, display_name(user))
     if row is None:
-        await message.answer("Ссылка недействительна или устарела. Попросите в зале прислать новую.")
+        await message.answer(tr(lang, "Ссылка недействительна или устарела. Попросите в зале прислать новую."))
         return
     await message.answer(
-        f"Готово! Бот будет напоминать об оплате абонемента: {row['full_name']}, зал «{row['gym_name']}».\n\n"
-        + await client_status_text(user.id)
-        + "\n\nОтписаться: /stop"
+        tr(lang, "Готово! Бот будет напоминать об оплате абонемента: {name}, зал «{gym}».",
+           name=row["full_name"], gym=row["gym_name"]) + "\n\n"
+        + await client_status_text(user.id, lang)
+        + "\n\n" + tr(lang, "Отписаться: /stop") + "\n" + tr(lang, "Язык / Тил: /lang")
     )
 
 
-async def client_status_text(user_id: int) -> str:
+async def client_status_text(user_id: int, lang: str = "ru") -> str:
     """Статус абонементов, на которые подписан спортсмен или родитель."""
     on = service.today()
     lines = []
@@ -111,70 +150,121 @@ async def client_status_text(user_id: int) -> str:
         if a is None:
             continue
         st = service.athlete_status(a, on)
+        date = service.fmt_date(st.paid_until)
         if st.code == "none":
-            text = "оплат пока нет"
+            text = tr(lang, "оплат пока нет")
         elif st.code == "frozen":
-            text = f"абонемент заморожен, оплачено до {service.fmt_date(st.paid_until)}"
+            text = tr(lang, "абонемент заморожен, оплачено до {date}", date=date)
         elif st.code == "overdue":
-            text = f"абонемент закончился {service.fmt_date(st.paid_until)}"
+            text = tr(lang, "абонемент закончился {date}", date=date)
         else:
-            text = f"оплачено до {service.fmt_date(st.paid_until)}"
+            text = tr(lang, "оплачено до {date}", date=date)
         lines.append(f"• {a['full_name']} ({c['gym_name']}): {text}")
     return "\n".join(lines)
 
 
 @router.message(Command("stop"))
 async def unsubscribe(message: Message) -> None:
+    lang = await user_lang(message.from_user)
     removed = await db.unsubscribe_client(message.from_user.id)
-    await message.answer("Напоминания об оплате отключены." if removed else "Вы не подписаны на напоминания.")
+    await message.answer(tr(lang, "Напоминания об оплате отключены.") if removed
+                         else tr(lang, "Вы не подписаны на напоминания."))
+
+
+@router.message(Command("lang"))
+async def choose_lang(message: Message, command: CommandObject) -> None:
+    """/lang — переключить язык: русский ↔ кыргызский (или /lang ru, /lang ky)."""
+    current = await user_lang(message.from_user)
+    arg = (command.args or "").strip().lower()
+    lang = arg if arg in ("ru", "ky") else ("ru" if current == "ky" else "ky")
+    await db.set_lang(message.from_user.id, lang)
+    await message.answer(tr(lang, "Язык: русский. Кыргызча: /lang ky") if lang == "ru"
+                         else tr(lang, "Тил: кыргызча. По-русски: /lang ru"))
+
+
+@router.message(Command("help"))
+async def help_cmd(message: Message) -> None:
+    lang = await user_lang(message.from_user)
+    parts = [tr(lang, "Учёт оплат спортсменов: кто оплатил, у кого заканчивается абонемент, заморозки и "
+                      "напоминания должникам.")]
+    parts.append("\n".join(f"• {tr(lang, text)}" for text in ROLE_ABOUT.values()))
+    parts.append(tr(lang, "Команды: /start — приложение, /remind — должники, /lang — язык, /stop — отключить "
+                          "напоминания об оплате."))
+    if support := support_text(lang):
+        parts.append(support)
+    await message.answer("\n\n".join(parts), reply_markup=app_keyboard(lang=lang), disable_web_page_preview=True)
 
 
 @router.message(CommandStart())
 async def start(message: Message) -> None:
+    user = message.from_user
+    lang = await user_lang(user)
     if not config.webapp_url:
         await message.answer("WEBAPP_URL не задан в .env — мини-приложение недоступно.")
         return
-    member = await db.get_membership(message.from_user.id)
-    if member is None and (status := await client_status_text(message.from_user.id)):
+    developer = user.id in config.admin_ids
+    member = await db.get_membership(user.id, developer=developer)
+    if developer:
+        await message.answer(
+            tr(lang, "Вы — разработчик. Все залы, подтверждения сотрудников и групп, оповещение всем и журнал — "
+                     "в приложении: Настройки → Кабинет разработчика."),
+            reply_markup=app_keyboard(lang=lang),
+        )
+        return
+    if member is None and (status := await client_status_text(user.id, lang)):
         # Спортсмен или родитель: показываем его абонементы
-        await message.answer(f"Ваши абонементы:\n{status}\n\nОтписаться от напоминаний: /stop")
+        await message.answer(tr(lang, "Ваши абонементы:") + f"\n{status}\n\n"
+                             + tr(lang, "Отписаться от напоминаний: /stop") + "\n" + tr(lang, "Язык / Тил: /lang"))
+        return
+    if member is not None and member["blocked"]:
+        await message.answer(tr(lang, "Зал «{name}» временно отключён. Обратитесь в техподдержку.", name=member["name"])
+                             + "\n\n" + support_text(lang), disable_web_page_preview=True)
         return
     if member is not None:
-        gyms = await db.list_memberships(message.from_user.id)
+        gyms = await db.list_memberships(user.id)
         await message.answer(
-            (f"Учёт оплат зала «{member['name']}»." if len(gyms) == 1 else
-             "Ваши залы: " + ", ".join(f"«{g['name']}»" for g in gyms)
-             + f".\nСейчас открыт «{member['name']}», переключить: Настройки → Мои залы.")
-            + "\nВсё делается в приложении:",
-            reply_markup=app_keyboard(),
+            (tr(lang, "Учёт оплат зала «{name}».", name=member["name"]) if len(gyms) == 1 else
+             tr(lang, "Ваши залы: {names}.", names=", ".join(f"«{g['name']}»" for g in gyms)) + "\n"
+             + tr(lang, "Сейчас открыт «{name}», переключить: Настройки → Мои залы.", name=member["name"]))
+            + "\n" + tr(lang, ROLE_ABOUT[member["role"]])
+            + "\n" + tr(lang, "Всё делается в приложении:"),
+            reply_markup=app_keyboard(lang=lang),
         )
-    elif can_create_gym(message.from_user.id):
+        return
+    pending = await db.pending_memberships(user.id)
+    if pending:
+        await message.answer(tr(lang, "Ваша заявка в зал «{gym}» ждёт подтверждения техподдержкой. Бот сообщит, "
+                                      "когда доступ откроется.", gym=pending[0]["name"])
+                             + "\n\n" + support_text(lang), disable_web_page_preview=True)
+    elif can_create_gym(user.id):
         await message.answer(
-            "Здравствуйте! Здесь можно вести учёт оплат спортсменов своего зала: "
-            "кто оплатил, у кого заканчивается абонемент, заморозки и напоминания должников.\n\n"
-            "Создайте свой зал — это займёт минуту:",
-            reply_markup=app_keyboard("Создать зал"),
+            tr(lang, "Здравствуйте! Здесь можно вести учёт оплат спортсменов своего зала: кто оплатил, у кого "
+                     "заканчивается абонемент, заморозки и напоминания должников.") + "\n\n"
+            + tr(lang, "Создайте свой зал — это займёт минуту:"),
+            reply_markup=app_keyboard("Создать зал", lang),
         )
     else:
         # Доступ только по приглашению: ссылкой или по ID, который владелец зала добавил сам
         await message.answer(
-            "Этот бот работает только по приглашению.\n\n"
-            f"Ваш Telegram ID: <code>{message.from_user.id}</code>\n"
-            "Отправьте его владельцу зала: @Maniabek или на номер в ватсап 0702006028 — он добавит вас в «Настройки → Сотрудники», "
-            "или попросите у него ссылку-приглашение.",
-            parse_mode="HTML",
+            tr(lang, "Этот бот работает только по приглашению.") + "\n\n"
+            + tr(lang, "Ваш Telegram ID: {id}", id=f"<code>{user.id}</code>") + "\n"
+            + tr(lang, "Отправьте его владельцу зала — он добавит вас, или попросите у него ссылку-приглашение. "
+                       "Хотите подключить свой зал — напишите в техподдержку.") + "\n\n"
+            + support_text(lang).replace("<", "&lt;") + "\n\n" + tr(lang, "Язык / Тил: /lang"),
+            parse_mode="HTML", disable_web_page_preview=True,
         )
 
 
 @router.message(Command("remind"))
 async def remind_now(message: Message) -> None:
-    member = await db.get_membership(message.from_user.id)
-    if member is None:
-        await message.answer("Сначала создайте зал: /start")
+    lang = await user_lang(message.from_user)
+    member = await db.get_membership(message.from_user.id, developer=message.from_user.id in config.admin_ids)
+    if member is None or member["blocked"]:
+        await message.answer(tr(lang, "Вы пока не работаете ни в одном зале: /start"))
         return
     athletes = visible_athletes(await db.list_athletes(member["id"]), member["role"], member["group_ids"])
-    text = service.build_reminder_text(athletes, service.today())
-    await message.answer(text or "Все оплаты в порядке.", reply_markup=app_keyboard())
+    text = service.build_reminder_text(athletes, service.today(), lang)
+    await message.answer(text or tr(lang, "Все оплаты в порядке."), reply_markup=app_keyboard(lang=lang))
 
 
 def visible_athletes(athletes, role: str, group_ids) -> list:
@@ -382,14 +472,17 @@ async def send_gym_reminder(gym, today, group_ids: set | None = None) -> None:
     athletes = await db.list_athletes(gym["id"])
     if group_ids is not None:
         athletes = [a for a in athletes if a["group_id"] in group_ids]
-    for member in await db.list_staff(gym["id"]):
+    staff = [m for m in await db.list_staff(gym["id"]) if m["status"] == "active"]
+    langs = await db.langs(m["user_id"] for m in staff)
+    for member in staff:
+        lang = langs.get(member["user_id"], "ru")
         # Каждому — свой список: тренеру только его группы
-        text = service.build_reminder_text(visible_athletes(athletes, member["role"], member["group_ids"]), today)
+        text = service.build_reminder_text(visible_athletes(athletes, member["role"], member["group_ids"]), today, lang)
         if text is None:
             continue
-        text = f"Зал «{gym['name']}»\n\n{text}"  # человек может работать в нескольких залах
+        text = tr(lang, "Зал «{name}»", name=gym["name"]) + f"\n\n{text}"  # человек может работать в нескольких залах
         try:
-            await bot.send_message(member["user_id"], text, reply_markup=app_keyboard())
+            await bot.send_message(member["user_id"], text, reply_markup=app_keyboard(lang=lang))
         except TelegramAPIError as e:
             # Например, сотрудник заблокировал бота — остальным всё равно отправляем
             log.warning("Не удалось отправить напоминание %s: %s", member["user_id"], e)
@@ -400,6 +493,7 @@ async def send_client_reminders(gym, today, group_ids: set | None = None) -> Non
     subscribers = await db.clients_by_athlete(gym["id"])
     if not subscribers:
         return
+    langs = await db.langs({u for users in subscribers.values() for u in users})
     for a in await db.list_athletes(gym["id"]):
         if group_ids is not None and a["group_id"] not in group_ids:
             continue
@@ -410,8 +504,10 @@ async def send_client_reminders(gym, today, group_ids: set | None = None) -> Non
         if notice is None or not await db.claim_notice(a["id"], notice[0]):
             continue
         for user_id in users:
+            lang = langs.get(user_id, "ru")
+            text = service.client_notice({**a, "gym_name": gym["name"]}, today, lang)[1]
             try:
-                await bot.send_message(user_id, notice[1] + "\n\nОтписаться: /stop")
+                await bot.send_message(user_id, text + "\n\n" + tr(lang, "Отписаться: /stop"))
             except TelegramAPIError as e:
                 log.warning("Не удалось напомнить подписчику %s: %s", user_id, e)
 
@@ -438,14 +534,35 @@ async def send_plan_notice(gym, today) -> None:
             log.warning("Не удалось уведомить владельца %s: %s", owner_id, e)
 
 
-async def notify_users(user_ids, text: str) -> None:
-    """Сообщения из мини-приложения (заявки на группы и т. п.). Если человек ещё не запускал
-    бота, Telegram не даст ему написать — это не ошибка."""
+async def notify_users(user_ids, text: str, **kw) -> None:
+    """Сообщения из мини-приложения (заявки на группы и т. п.) — каждому на его языке.
+    Если человек ещё не запускал бота, Telegram не даст ему написать — это не ошибка."""
+    user_ids = list(dict.fromkeys(user_ids))
+    langs = await db.langs(user_ids) if user_ids else {}
     for user_id in user_ids:
+        lang = langs.get(user_id, "ru")
         try:
-            await bot.send_message(user_id, text, reply_markup=app_keyboard())
+            await bot.send_message(user_id, tr(lang, text, **kw), reply_markup=app_keyboard(lang=lang))
         except TelegramAPIError as e:
             log.info("Не удалось написать %s: %s", user_id, e)
+
+
+async def broadcast(user_ids, text: str, reply_to: int) -> None:
+    """Оповещение всем из кабинета разработчика. Не быстрее ~20 сообщений в секунду (лимит Telegram — 30)."""
+    sent = 0
+    for user_id in user_ids:
+        try:
+            await bot.send_message(user_id, f"📢 {text}")
+            sent += 1
+        except TelegramAPIError as e:
+            log.info("Оповещение не доставлено %s: %s", user_id, e)
+        await asyncio.sleep(0.05)
+    lang = await db.get_lang(reply_to) or "ru"
+    try:
+        await bot.send_message(reply_to, tr(lang, "Оповещение отправлено: доставлено {sent} из {total}.",
+                                            sent=sent, total=len(user_ids)))
+    except TelegramAPIError as e:
+        log.warning("Не удалось сообщить итог оповещения: %s", e)
 
 
 async def send_file(user_id: int, data: bytes, filename: str, caption: str) -> None:
@@ -475,8 +592,9 @@ async def check_gym_reminders(gym, now: datetime, buckets=None, done: set | None
     for group_id, settings in buckets:
         if reminder_due(now, settings) and await claim(_claim_key("last_reminder", group_id)):
             staff_due.add(group_id)
-        # Спортсменам и родителям — каждый день во время напоминаний их группы
-        if (gym["client_reminders"] and now.time() >= settings["reminder_time"]
+        # Спортсменам и родителям — каждый день во время напоминаний их группы (если группа это включила;
+        # для спортсменов без группы — настройка зала)
+        if (settings["client_reminders"] and now.time() >= settings["reminder_time"]
                 and await claim(_claim_key("client_reminder", group_id))):
             client_due.add(group_id)
     if staff_due:
@@ -515,6 +633,8 @@ async def reminders_loop() -> None:
                 loaded_at = now
                 done = {d for d in done if d[2] == now.date()}  # вчерашние отметки не нужны
             for gym, buckets in schedule:
+                if gym["blocked"]:
+                    continue  # зал отключён разработчиком
                 try:
                     await check_gym_reminders(gym, now, buckets, done)
                 except Exception:
@@ -623,13 +743,18 @@ async def keep_alive_loop() -> None:
 
 # ---------- запуск ----------
 async def setup_bot_ui() -> None:
-    await bot.set_my_commands([
-        BotCommand(command="start", description="Открыть приложение"),
-        BotCommand(command="remind", description="Кто должен оплатить"),
-        BotCommand(command="stop", description="Отключить напоминания об оплате"),
-        BotCommand(command="paysupport", description="Помощь по оплате подписки"),
-        BotCommand(command="terms", description="Политика конфиденциальности"),
-    ])
+    commands = [
+        ("start", "Открыть приложение"),
+        ("remind", "Кто должен оплатить"),
+        ("help", "Помощь и техподдержка"),
+        ("lang", "Язык: русский / кыргызча"),
+        ("stop", "Отключить напоминания об оплате"),
+        ("terms", "Политика конфиденциальности"),
+    ]
+    await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in commands])
+    # Тем, у кого Telegram на кыргызском, — описания команд по-кыргызски
+    await bot.set_my_commands([BotCommand(command=c, description=tr("ky", d)) for c, d in commands],
+                              language_code="ky")
     if config.webapp_url:
         menu_button = MenuButtonWebApp(text="Оплаты", web_app=WebAppInfo(url=config.webapp_url))
     else:
@@ -667,7 +792,8 @@ async def main() -> None:
 
     bot_info = await bot.get_me()
     app = create_app(db, on_gym_created=notify_gym_created, bot_username=bot_info.username, send_file=send_file,
-                     create_invoice=create_invoice if config.free_athletes > 0 else None, notify=notify_users)
+                     create_invoice=create_invoice if config.free_athletes > 0 else None, notify=notify_users,
+                     broadcast=broadcast, backup=lambda user_id: send_backup([user_id]))
     if config.use_webhook:
         SimpleRequestHandler(dispatcher=dp, bot=bot, secret_token=webhook_secret()).register(
             app, path=WEBHOOK_PATH

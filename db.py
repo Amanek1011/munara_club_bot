@@ -248,6 +248,26 @@ CREATE TABLE IF NOT EXISTS bot_state (
     value TEXT NOT NULL
 );
 
+-- Сотрудник, которого добавил или пригласил владелец, ждёт подтверждения разработчика (status 'pending')
+ALTER TABLE staff ADD COLUMN IF NOT EXISTS status VARCHAR(10) NOT NULL DEFAULT 'active';
+ALTER TABLE staff ADD COLUMN IF NOT EXISTS added_by BIGINT;
+-- Разработчик может временно отключить зал
+ALTER TABLE gyms ADD COLUMN IF NOT EXISTS blocked BOOLEAN NOT NULL DEFAULT FALSE;
+-- Тренер попросил удалить свою группу — ждёт подтверждения владельца
+ALTER TABLE groups ADD COLUMN IF NOT EXISTS delete_requested_by BIGINT;
+-- «Напоминать спортсменам и родителям» — у каждой группы свой переключатель (сначала как у зала)
+ALTER TABLE groups ADD COLUMN IF NOT EXISTS client_reminders BOOLEAN;
+UPDATE groups g SET client_reminders = z.client_reminders
+FROM gyms z WHERE z.id = g.gym_id AND g.client_reminders IS NULL;
+ALTER TABLE groups ALTER COLUMN client_reminders SET DEFAULT TRUE;
+-- К какой группе относится действие в журнале (тренер видит журнал своих групп)
+ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS group_id INTEGER;
+-- Язык интерфейса и сообщений бота: ru или ky
+CREATE TABLE IF NOT EXISTS user_settings (
+    user_id BIGINT PRIMARY KEY,
+    lang    VARCHAR(2) NOT NULL DEFAULT 'ru' CHECK (lang IN ('ru', 'ky'))
+);
+
 -- Перенос данных самой первой версии: last_payment становится первой записью истории
 INSERT INTO payments (athlete_id, paid_on, period_start)
 SELECT a.id, a.last_payment, a.last_payment
@@ -266,7 +286,7 @@ ATHLETE_COLUMNS = """
 """
 
 GYM_COLUMNS = """g.id, g.name, g.currency, g.reminder_time, g.reminder_days, g.client_reminders,
-    g.plan_until, g.free_forever,
+    g.plan_until, g.free_forever, g.blocked,
     (SELECT COUNT(*) FROM athletes x WHERE x.gym_id = g.id) AS athletes_count"""
 
 
@@ -349,14 +369,27 @@ class Database:
             name, s.currency, s.reminder_time, list(s.reminder_days), created_by, free_forever, terms,
         )
 
-    async def get_membership(self, user_id: int) -> asyncpg.Record | None:
+    async def get_membership(self, user_id: int, developer: bool = False) -> asyncpg.Record | None:
         """Текущий зал пользователя (последний открытый), его роль и группы (для тренера),
-        или None, если он ни в одном зале."""
+        или None, если он ни в одном зале. Сотрудник, ещё не подтверждённый разработчиком, — не в зале.
+
+        Разработчик открывает любой зал (из кабинета разработчика) и работает в нём как владелец."""
+        if developer:
+            row = await self.pool.fetchrow(
+                f"""SELECT {GYM_COLUMNS}, 'owner' AS role, '{{}}'::integer[] AS group_ids,
+                           COALESCE(NULLIF(s.name, ''), 'Разработчик') AS staff_name
+                    FROM user_gym u JOIN gyms g ON g.id = u.gym_id
+                    LEFT JOIN staff s ON s.gym_id = g.id AND s.user_id = u.user_id
+                    WHERE u.user_id = $1""",
+                user_id,
+            )
+            if row is not None:
+                return row
         return await self.pool.fetchrow(
             f"""SELECT {GYM_COLUMNS}, s.role, s.group_ids, s.name AS staff_name
                 FROM staff s JOIN gyms g ON g.id = s.gym_id
                 LEFT JOIN user_gym u ON u.user_id = s.user_id AND u.gym_id = s.gym_id
-                WHERE s.user_id = $1
+                WHERE s.user_id = $1 AND s.status = 'active'
                 ORDER BY (u.gym_id IS NOT NULL) DESC, s.created_at, g.id LIMIT 1""",
             user_id,
         )
@@ -365,17 +398,28 @@ class Database:
         """Все залы пользователя — для переключателя залов."""
         return await self.pool.fetch(
             """SELECT g.id, g.name, s.role FROM staff s JOIN gyms g ON g.id = s.gym_id
-               WHERE s.user_id = $1 ORDER BY lower(g.name), g.id""",
+               WHERE s.user_id = $1 AND s.status = 'active' ORDER BY lower(g.name), g.id""",
             user_id,
         )
 
-    async def set_active_gym(self, user_id: int, gym_id: int) -> bool:
-        """Переключиться на другой свой зал. False — пользователь в нём не работает."""
+    async def pending_memberships(self, user_id: int) -> list[asyncpg.Record]:
+        """Залы, куда человека добавили, но разработчик ещё не подтвердил."""
+        return await self.pool.fetch(
+            """SELECT g.id, g.name, s.role FROM staff s JOIN gyms g ON g.id = s.gym_id
+               WHERE s.user_id = $1 AND s.status = 'pending' ORDER BY s.created_at""",
+            user_id,
+        )
+
+    async def set_active_gym(self, user_id: int, gym_id: int, developer: bool = False) -> bool:
+        """Переключиться на другой свой зал. False — пользователь в нём не работает
+        (разработчик может открыть любой существующий зал)."""
         row = await self.pool.fetchval(
             """INSERT INTO user_gym (user_id, gym_id)
-               SELECT $1, $2 WHERE EXISTS (SELECT 1 FROM staff WHERE user_id = $1 AND gym_id = $2)
+               SELECT $1, $2 WHERE EXISTS (SELECT 1 FROM staff WHERE user_id = $1 AND gym_id = $2
+                                                                  AND status = 'active')
+                                OR ($3 AND EXISTS (SELECT 1 FROM gyms WHERE id = $2))
                ON CONFLICT (user_id) DO UPDATE SET gym_id = EXCLUDED.gym_id RETURNING gym_id""",
-            user_id, gym_id,
+            user_id, gym_id, developer,
         )
         return row is not None
 
@@ -414,7 +458,7 @@ class Database:
         return await self.pool.fetch(f"SELECT {GYM_COLUMNS} FROM gyms g ORDER BY g.id")
 
     async def staff_ids(self, gym_id: int) -> list[int]:
-        rows = await self.pool.fetch("SELECT user_id FROM staff WHERE gym_id = $1", gym_id)
+        rows = await self.pool.fetch("SELECT user_id FROM staff WHERE gym_id = $1 AND status = 'active'", gym_id)
         return [r["user_id"] for r in rows]
 
     async def set_staff_name(self, user_id: int, name: str) -> None:
@@ -424,12 +468,13 @@ class Database:
         )
 
     async def owner_ids(self, gym_id: int) -> list[int]:
-        rows = await self.pool.fetch("SELECT user_id FROM staff WHERE gym_id = $1 AND role = 'owner'", gym_id)
+        rows = await self.pool.fetch(
+            "SELECT user_id FROM staff WHERE gym_id = $1 AND role = 'owner' AND status = 'active'", gym_id)
         return [r["user_id"] for r in rows]
 
     async def list_staff(self, gym_id: int) -> list[asyncpg.Record]:
         return await self.pool.fetch(
-            """SELECT user_id, name, role, group_ids, created_at FROM staff WHERE gym_id = $1
+            """SELECT user_id, name, role, group_ids, status, created_at FROM staff WHERE gym_id = $1
                ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, created_at""",
             gym_id,
         )
@@ -443,22 +488,65 @@ class Database:
             return "not_found"
         if row["role"] == "owner" and new_role != "owner":
             owners = await conn.fetchval(
-                "SELECT COUNT(*) FROM staff WHERE gym_id = $1 AND role = 'owner'", gym_id
+                "SELECT COUNT(*) FROM staff WHERE gym_id = $1 AND role = 'owner' AND status = 'active'", gym_id
             )
             if owners <= 1:
                 return "last_owner"
         return None
 
     async def add_staff(self, gym_id: int, user_id: int, role: str, group_ids: list[int], name: str,
-                        added_by: int) -> str:
-        """Владелец заранее добавляет сотрудника по Telegram ID: 'ok' | 'member' (уже работает в зале)."""
+                        added_by: int, pending: bool = False) -> str:
+        """Сотрудник по Telegram ID: 'ok' | 'member' (уже работает в зале или уже ждёт подтверждения).
+        pending — добавил владелец: доступ появится после подтверждения разработчиком."""
         async with self.pool.acquire() as conn, conn.transaction():
             added = await conn.fetchval(
-                """INSERT INTO staff (user_id, gym_id, role, group_ids, name) VALUES ($1, $2, $3, $4, $5)
+                """INSERT INTO staff (user_id, gym_id, role, group_ids, name, status, added_by)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7)
                    ON CONFLICT (gym_id, user_id) DO NOTHING RETURNING user_id""",
                 user_id, gym_id, role, group_ids if role == "trainer" else [], name,
+                "pending" if pending else "active", added_by,
             )
+            if added is not None and not pending and not await conn.fetchval(
+                    "SELECT 1 FROM user_gym WHERE user_id = $1", user_id):
+                await self._set_active(conn, user_id, gym_id)
             return "ok" if added is not None else "member"
+
+    async def get_staff(self, gym_id: int, user_id: int) -> asyncpg.Record | None:
+        return await self.pool.fetchrow(
+            "SELECT user_id, name, role, group_ids, status, added_by FROM staff WHERE gym_id = $1 AND user_id = $2",
+            gym_id, user_id,
+        )
+
+    async def list_pending_staff(self) -> list[asyncpg.Record]:
+        """Сотрудники всех залов, которых ещё не подтвердил разработчик."""
+        return await self.pool.fetch(
+            """SELECT s.gym_id, g.name AS gym_name, s.user_id, s.name, s.role, s.group_ids, s.created_at,
+                      s.added_by, a.name AS added_by_name,
+                      (SELECT string_agg(x.group_name, ', ' ORDER BY x.group_name) FROM groups x
+                       WHERE x.group_id = ANY(s.group_ids)) AS group_names
+               FROM staff s JOIN gyms g ON g.id = s.gym_id
+               LEFT JOIN staff a ON a.gym_id = s.gym_id AND a.user_id = s.added_by
+               WHERE s.status = 'pending' ORDER BY s.created_at""",
+        )
+
+    async def approve_staff(self, gym_id: int, user_id: int) -> asyncpg.Record | None:
+        """Разработчик подтвердил сотрудника. None — такой заявки нет."""
+        async with self.pool.acquire() as conn, conn.transaction():
+            row = await conn.fetchrow(
+                """UPDATE staff SET status = 'active' WHERE gym_id = $1 AND user_id = $2 AND status = 'pending'
+                   RETURNING user_id, name, role, added_by""",
+                gym_id, user_id,
+            )
+            if row is not None:
+                await self._set_active(conn, user_id, gym_id)
+            return row
+
+    async def reject_staff(self, gym_id: int, user_id: int) -> asyncpg.Record | None:
+        return await self.pool.fetchrow(
+            """DELETE FROM staff WHERE gym_id = $1 AND user_id = $2 AND status = 'pending'
+               RETURNING user_id, name, role, added_by""",
+            gym_id, user_id,
+        )
 
     async def update_staff(self, gym_id: int, user_id: int, role: str, group_ids: list[int],
                            name: str | None = None) -> str:
@@ -511,14 +599,16 @@ class Database:
         )
         return result != "DELETE 0"
 
-    async def accept_invite(self, token: str, user_id: int, name: str) -> tuple[str, asyncpg.Record | None]:
+    async def accept_invite(self, token: str, user_id: int, name: str,
+                            developers=frozenset()) -> tuple[str, dict | None]:
         """Сотрудник открыл ссылку. Возвращает (статус, данные):
-        'ok' — добавлен (данные: gym_id, gym_name, role);
+        'ok' — добавлен (данные: gym_id, gym_name, role, pending — ждёт подтверждения разработчика:
+               так бывает, если ссылку создал не разработчик);
         'member' — уже работает в этом зале (данные: зал);
         'invalid' — ссылки нет, она использована или истекла."""
         async with self.pool.acquire() as conn, conn.transaction():
             inv = await conn.fetchrow(
-                """SELECT i.gym_id, i.role, i.group_ids, g.name AS gym_name
+                """SELECT i.gym_id, i.role, i.group_ids, i.created_by, g.name AS gym_name
                    FROM invites i JOIN gyms g ON g.id = i.gym_id
                    WHERE i.token = $1 AND i.used_at IS NULL AND i.expires_at > now()
                    FOR UPDATE OF i""",
@@ -533,34 +623,54 @@ class Database:
             )
             if current is not None:
                 return "member", current  # ссылка остаётся неиспользованной
+            pending = inv["created_by"] not in developers
             await conn.execute(
-                "INSERT INTO staff (user_id, gym_id, role, group_ids, name) VALUES ($1, $2, $3, $4, $5)",
+                """INSERT INTO staff (user_id, gym_id, role, group_ids, name, status, added_by)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7)""",
                 user_id, inv["gym_id"], inv["role"], inv["group_ids"], name,
+                "pending" if pending else "active", inv["created_by"],
             )
-            await self._set_active(conn, user_id, inv["gym_id"])
+            if not pending:
+                await self._set_active(conn, user_id, inv["gym_id"])
             await conn.execute(
                 "UPDATE invites SET used_by = $2, used_at = now() WHERE token = $1", token, user_id
             )
             await self._add_audit(conn, inv["gym_id"], user_id, name,
-                                  f"Присоединился как {service.ROLE_NAMES[inv['role']]}")
-            return "ok", inv
+                                  f"Присоединился как {service.ROLE_NAMES[inv['role']]}"
+                                  + (" (ждёт подтверждения разработчика)" if pending else ""))
+            return "ok", {**inv, "pending": pending}
 
     # ---------- журнал ----------
     @staticmethod
-    async def _add_audit(conn, gym_id: int, user_id: int | None, actor: str | None, action: str) -> None:
+    async def _add_audit(conn, gym_id: int, user_id: int | None, actor: str | None, action: str,
+                         group_id: int | None = None) -> None:
         await conn.execute(
-            "INSERT INTO audit_log (gym_id, user_id, actor, action) VALUES ($1, $2, $3, $4)",
-            gym_id, user_id, actor, action,
+            "INSERT INTO audit_log (gym_id, user_id, actor, action, group_id) VALUES ($1, $2, $3, $4, $5)",
+            gym_id, user_id, actor, action, group_id,
         )
 
-    async def add_audit(self, gym_id: int, user_id: int | None, actor: str | None, action: str) -> None:
-        await self._add_audit(self.pool, gym_id, user_id, actor, action)
+    async def add_audit(self, gym_id: int, user_id: int | None, actor: str | None, action: str,
+                        group_id: int | None = None) -> None:
+        await self._add_audit(self.pool, gym_id, user_id, actor, action, group_id)
 
-    async def list_audit(self, gym_id: int, limit: int = 200) -> list[asyncpg.Record]:
+    async def list_audit(self, gym_id: int, limit: int = 200, group_ids: list[int] | None = None,
+                         user_id: int | None = None) -> list[asyncpg.Record]:
+        """Журнал зала. group_ids — только действия по этим группам и действия самого user_id (тренер)."""
         return await self.pool.fetch(
             """SELECT id, user_id, actor, action, created_at FROM audit_log
-               WHERE gym_id = $1 ORDER BY id DESC LIMIT $2""",
-            gym_id, limit,
+               WHERE gym_id = $1 AND ($3::integer[] IS NULL OR group_id = ANY($3) OR user_id = $4)
+               ORDER BY id DESC LIMIT $2""",
+            gym_id, limit, group_ids, user_id,
+        )
+
+    async def list_all_audit(self, limit: int = 300, gym_id: int | None = None) -> list[asyncpg.Record]:
+        """Журнал всех залов — для разработчика."""
+        return await self.pool.fetch(
+            """SELECT l.id, l.gym_id, g.name AS gym_name, l.user_id, l.actor, l.action, l.created_at
+               FROM audit_log l JOIN gyms g ON g.id = l.gym_id
+               WHERE $2::integer IS NULL OR l.gym_id = $2
+               ORDER BY l.id DESC LIMIT $1""",
+            limit, gym_id,
         )
 
     # ---------- подписка зала ----------
@@ -617,7 +727,9 @@ class Database:
         return await self.pool.fetch(
             """SELECT g.group_id AS id, g.group_name AS name, COUNT(a.id) AS athletes,
                       COALESCE(g.reminder_time, z.reminder_time) AS reminder_time,
-                      COALESCE(g.reminder_days, z.reminder_days) AS reminder_days
+                      COALESCE(g.reminder_days, z.reminder_days) AS reminder_days,
+                      COALESCE(g.client_reminders, z.client_reminders) AS client_reminders,
+                      g.delete_requested_by
                FROM groups g JOIN gyms z ON z.id = g.gym_id
                LEFT JOIN athletes a ON a.group_id = g.group_id
                WHERE g.gym_id = $1 AND g.status = 'active'
@@ -625,15 +737,32 @@ class Database:
             gym_id,
         )
 
-    async def list_pending_groups(self, gym_id: int, requested_by: int | None = None) -> list[asyncpg.Record]:
-        """Группы, которые тренеры попросили создать (ждут подтверждения владельца)."""
+    async def list_pending_groups(self, gym_id: int | None, requested_by: int | None = None) -> list[asyncpg.Record]:
+        """Заявки тренеров: создать группу (kind 'create') или удалить свою (kind 'delete').
+        gym_id=None — заявки всех залов (кабинет разработчика)."""
         return await self.pool.fetch(
-            """SELECT g.group_id AS id, g.group_name AS name, g.requested_by, s.name AS trainer_name
-               FROM groups g LEFT JOIN staff s ON s.user_id = g.requested_by AND s.gym_id = g.gym_id
-               WHERE g.gym_id = $1 AND g.status = 'pending' AND ($2::bigint IS NULL OR g.requested_by = $2)
+            """SELECT g.group_id AS id, g.group_name AS name, g.gym_id, z.name AS gym_name,
+                      CASE WHEN g.status = 'pending' THEN 'create' ELSE 'delete' END AS kind,
+                      CASE WHEN g.status = 'pending' THEN g.requested_by ELSE g.delete_requested_by END AS requested_by,
+                      s.name AS trainer_name
+               FROM groups g JOIN gyms z ON z.id = g.gym_id
+               LEFT JOIN staff s ON s.gym_id = g.gym_id
+                    AND s.user_id = CASE WHEN g.status = 'pending' THEN g.requested_by ELSE g.delete_requested_by END
+               WHERE ($1::integer IS NULL OR g.gym_id = $1)
+                 AND (g.status = 'pending' OR g.delete_requested_by IS NOT NULL)
+                 AND ($2::bigint IS NULL OR g.requested_by = $2 OR g.delete_requested_by = $2)
                ORDER BY g.created_at""",
             gym_id, requested_by,
         )
+
+    @_changes_schedule
+    async def request_group_delete(self, gym_id: int, group_id: int, user_id: int) -> bool:
+        result = await self.pool.execute(
+            """UPDATE groups SET delete_requested_by = $3
+               WHERE group_id = $1 AND gym_id = $2 AND status = 'active'""",
+            group_id, gym_id, user_id,
+        )
+        return result != "UPDATE 0"
 
     async def group_exists(self, gym_id: int, group_id: int) -> bool:
         return bool(await self.pool.fetchval(
@@ -663,13 +792,37 @@ class Database:
             return None
 
     @_changes_schedule
-    async def approve_group(self, gym_id: int, group_id: int) -> asyncpg.Record | str | None:
-        """Подтверждает группу тренера и сразу закрепляет её за ним.
-        None — такой заявки нет; 'exists' — группа с таким названием уже есть."""
+    async def approve_group(self, gym_id: int, group_id: int) -> dict | str | None:
+        """Подтверждает заявку тренера: новую группу (закрепляет за ним) или удаление его группы.
+        Возвращает {id, name, requested_by, kind}; None — такой заявки нет;
+        'exists' — группа с таким названием уже есть."""
+        group = await self.get_group(gym_id, group_id)
+        if group is None:
+            return None
+        if group["status"] == "active":
+            if group["delete_requested_by"] is None or not await self.delete_group(gym_id, group_id):
+                return None
+            return {"id": group_id, "name": group["name"], "requested_by": group["delete_requested_by"],
+                    "kind": "delete"}
         try:
-            return await self._approve_group(gym_id, group_id)
+            row = await self._approve_group(gym_id, group_id)
         except asyncpg.UniqueViolationError:
             return "exists"
+        return None if row is None else {**row, "kind": "create"}
+
+    @_changes_schedule
+    async def reject_group(self, gym_id: int, group_id: int) -> dict | None:
+        """Отклоняет заявку: новая группа удаляется, просьба удалить группу снимается."""
+        group = await self.get_group(gym_id, group_id)
+        if group is None:
+            return None
+        if group["status"] == "pending":
+            await self.delete_group(gym_id, group_id)
+            return {"id": group_id, "name": group["name"], "requested_by": group["requested_by"], "kind": "create"}
+        if group["delete_requested_by"] is None:
+            return None
+        await self.pool.execute("UPDATE groups SET delete_requested_by = NULL WHERE group_id = $1", group_id)
+        return {"id": group_id, "name": group["name"], "requested_by": group["delete_requested_by"], "kind": "delete"}
 
     async def _approve_group(self, gym_id: int, group_id: int) -> asyncpg.Record | None:
         async with self.pool.acquire() as conn, conn.transaction():
@@ -689,7 +842,7 @@ class Database:
 
     async def get_group(self, gym_id: int, group_id: int) -> asyncpg.Record | None:
         return await self.pool.fetchrow(
-            """SELECT group_id AS id, group_name AS name, status, requested_by FROM groups
+            """SELECT group_id AS id, group_name AS name, status, requested_by, delete_requested_by FROM groups
                WHERE group_id = $1 AND gym_id = $2""",
             group_id, gym_id,
         )
@@ -707,11 +860,12 @@ class Database:
 
     @_changes_schedule
     async def set_group_reminders(self, gym_id: int, group_id: int, reminder_time: time,
-                                  reminder_days: list[int]) -> bool:
+                                  reminder_days: list[int], client_reminders: bool | None = None) -> bool:
         result = await self.pool.execute(
-            """UPDATE groups SET reminder_time = $3, reminder_days = $4
+            """UPDATE groups SET reminder_time = $3, reminder_days = $4,
+                                 client_reminders = COALESCE($5, client_reminders)
                WHERE group_id = $1 AND gym_id = $2 AND status = 'active'""",
-            group_id, gym_id, reminder_time, reminder_days,
+            group_id, gym_id, reminder_time, reminder_days, client_reminders,
         )
         return result != "UPDATE 0"
 
@@ -887,12 +1041,13 @@ class Database:
                     )
                     if recent is not None:
                         raise service.NeedsConfirm(
-                            f"Оплату уже отметили только что — оплачено до {service.fmt_date(until)}. "
-                            f"Отметить ещё один месяц (до {service.fmt_date(new_until)})?")
+                            "Оплату уже отметили только что — оплачено до {until}. "
+                            "Отметить ещё один месяц (до {new_until})?",
+                            until=service.fmt_date(until), new_until=service.fmt_date(new_until))
                     if until is not None and (until - today).days > service.PAID_AHEAD_DAYS:
                         raise service.NeedsConfirm(
-                            f"Уже оплачено до {service.fmt_date(until)}. "
-                            f"Отметить ещё один месяц заранее (до {service.fmt_date(new_until)})?")
+                            "Уже оплачено до {until}. Отметить ещё один месяц заранее (до {new_until})?",
+                            until=service.fmt_date(until), new_until=service.fmt_date(new_until))
             payment_id = await conn.fetchval(
                 """INSERT INTO payments (athlete_id, paid_on, period_start, amount)
                    VALUES ($1, $2, $3, $4) RETURNING id""",
@@ -1069,12 +1224,65 @@ class Database:
     # ---------- выгрузка ----------
     async def export_payments(self, gym_id: int) -> list[asyncpg.Record]:
         return await self.pool.fetch(
-            """SELECT p.paid_on, a.full_name, g.group_name, p.kind, p.period_start, p.amount
+            """SELECT p.paid_on, a.full_name, a.group_id, g.group_name, p.kind, p.period_start, p.amount
                FROM payments p JOIN athletes a ON a.id = p.athlete_id
                LEFT JOIN groups g ON g.group_id = a.group_id
                WHERE a.gym_id = $1 ORDER BY p.paid_on DESC, p.id DESC""",
             gym_id,
         )
+
+    # ---------- кабинет разработчика ----------
+    async def dev_stats(self) -> asyncpg.Record:
+        return await self.pool.fetchrow(
+            """SELECT (SELECT COUNT(*) FROM gyms) AS gyms,
+                      (SELECT COUNT(*) FROM gyms WHERE blocked) AS blocked,
+                      (SELECT COUNT(*) FROM athletes WHERE gym_id IS NOT NULL) AS athletes,
+                      (SELECT COUNT(DISTINCT user_id) FROM staff WHERE status = 'active') AS staff,
+                      (SELECT COUNT(DISTINCT user_id) FROM clients) AS clients,
+                      (SELECT COUNT(*) FROM payments WHERE paid_on >= date_trunc('month', now())) AS payments,
+                      (SELECT COALESCE(SUM(amount), 0) FROM payments
+                       WHERE paid_on >= date_trunc('month', now())) AS income"""
+        )
+
+    async def dev_gyms(self) -> list[asyncpg.Record]:
+        return await self.pool.fetch(
+            f"""SELECT {GYM_COLUMNS}, g.created_at,
+                       (SELECT string_agg(COALESCE(NULLIF(s.name, ''), 'ID ' || s.user_id), ', ')
+                        FROM staff s WHERE s.gym_id = g.id AND s.role = 'owner' AND s.status = 'active') AS owners,
+                       (SELECT COUNT(*) FROM staff s WHERE s.gym_id = g.id AND s.status = 'active') AS staff_count,
+                       (SELECT COUNT(*) FROM groups x WHERE x.gym_id = g.id AND x.status = 'active') AS groups_count
+                FROM gyms g ORDER BY lower(g.name), g.id"""
+        )
+
+    @_changes_schedule
+    async def set_gym_blocked(self, gym_id: int, blocked: bool) -> bool:
+        result = await self.pool.execute("UPDATE gyms SET blocked = $2 WHERE id = $1", gym_id, blocked)
+        return result != "UPDATE 0"
+
+    async def broadcast_recipients(self, roles: list[str], clients: bool) -> list[int]:
+        """Кому отправить оповещение: сотрудники с этими ролями и (или) подписанные родители и спортсмены."""
+        rows = await self.pool.fetch(
+            """SELECT user_id FROM staff WHERE status = 'active' AND role = ANY($1::text[])
+               UNION SELECT user_id FROM clients WHERE $2""",
+            roles, clients,
+        )
+        return sorted(r["user_id"] for r in rows)
+
+    # ---------- язык ----------
+    async def get_lang(self, user_id: int) -> str | None:
+        return await self.pool.fetchval("SELECT lang FROM user_settings WHERE user_id = $1", user_id)
+
+    async def set_lang(self, user_id: int, lang: str) -> None:
+        await self.pool.execute(
+            """INSERT INTO user_settings (user_id, lang) VALUES ($1, $2)
+               ON CONFLICT (user_id) DO UPDATE SET lang = EXCLUDED.lang""",
+            user_id, lang,
+        )
+
+    async def langs(self, user_ids) -> dict[int, str]:
+        rows = await self.pool.fetch(
+            "SELECT user_id, lang FROM user_settings WHERE user_id = ANY($1::bigint[])", list(user_ids))
+        return {r["user_id"]: r["lang"] for r in rows}
 
     # ---------- служебное ----------
     async def claim_reminder(self, gym_id: int, day: date, kind: str = "last_reminder") -> bool:
