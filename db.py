@@ -402,6 +402,14 @@ class Database:
             user_id,
         )
 
+    async def active_staff_gyms(self, user_id: int) -> list[asyncpg.Record]:
+        """Все залы, где человек работает, с ролью и группами — для напоминания по команде."""
+        return await self.pool.fetch(
+            """SELECT g.id, g.name, g.blocked, s.role, s.group_ids FROM staff s JOIN gyms g ON g.id = s.gym_id
+               WHERE s.user_id = $1 AND s.status = 'active' ORDER BY lower(g.name), g.id""",
+            user_id,
+        )
+
     async def pending_memberships(self, user_id: int) -> list[asyncpg.Record]:
         """Залы, куда человека добавили, но разработчик ещё не подтвердил."""
         return await self.pool.fetch(

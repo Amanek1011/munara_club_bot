@@ -188,8 +188,8 @@ async def help_cmd(message: Message) -> None:
     parts = [tr(lang, "Учёт оплат спортсменов: кто оплатил, у кого заканчивается абонемент, заморозки и "
                       "напоминания должникам.")]
     parts.append("\n".join(f"• {tr(lang, text)}" for text in ROLE_ABOUT.values()))
-    parts.append(tr(lang, "Команды: /start — приложение, /remind — должники, /remindall — разослать напоминание "
-                          "всем сейчас, /lang — язык, /stop — отключить напоминания об оплате."))
+    parts.append(tr(lang, "Команды: /start — приложение, /remind — должники, /remindall — напоминание о должниках "
+                          "себе сейчас, /lang — язык, /stop — отключить напоминания об оплате."))
     if support := support_text(lang):
         parts.append(support)
     await message.answer("\n\n".join(parts), reply_markup=app_keyboard(lang=lang), disable_web_page_preview=True)
@@ -269,39 +269,30 @@ async def remind_now(message: Message) -> None:
 
 @router.message(Command("remindall"))
 async def remind_all_now(message: Message) -> None:
-    """Разослать напоминание о должниках прямо сейчас — не дожидаясь времени и дня по расписанию.
-
-    Владелец — всем сотрудникам зала по всем группам, тренер — по своим группам. Плюс спортсменам и
-    родителям, если у группы это включено (каждому — не чаще раза за период, как и по расписанию).
-    Расписание не сбивается: плановое напоминание всё равно придёт в своё время."""
-    lang = await user_lang(message.from_user)
-    member = await db.get_membership(message.from_user.id, developer=message.from_user.id in config.admin_ids)
-    if member is None or member["blocked"]:
+    """Напоминание о должниках прямо сейчас — только тому, кто написал команду, не дожидаясь времени
+    и дня по расписанию. То же сообщение, что приходит по расписанию: по каждому залу, где человек
+    работает (тренеру — только его группы). Никому другому ничего не отправляется."""
+    user = message.from_user
+    lang = await user_lang(user)
+    gyms = [g for g in await db.active_staff_gyms(user.id) if not g["blocked"]]
+    if user.id in config.admin_ids:
+        # Разработчик — ещё и зал, открытый сейчас в кабинете
+        current = await db.get_membership(user.id, developer=True)
+        if current is not None and all(g["id"] != current["id"] for g in gyms):
+            gyms.append(current)
+    if not gyms:
         await message.answer(tr(lang, "Вы пока не работаете ни в одном зале: /start"))
         return
-    if member["role"] not in ("owner", "trainer"):
-        await message.answer(tr(lang, "Разослать напоминание может владелец или тренер. Посмотреть должников: /remind"))
-        return
-    gym = await db.get_gym(member["id"])
-    buckets = await reminder_buckets(gym)
-    group_ids = {g for g, _ in buckets}
-    if member["role"] == "trainer":
-        group_ids &= set(member["group_ids"])
-    if not group_ids:
-        await message.answer(tr(lang, "У вас пока нет групп."))
-        return
-    sent = await send_gym_reminder(gym, service.today(), group_ids)
-    client_groups = {g for g, settings in buckets if g in group_ids and settings["client_reminders"]}
-    if client_groups:
-        await send_client_reminders(gym, service.today(), client_groups)
+    today = service.today()
+    sent = False
+    for gym in gyms:
+        athletes = visible_athletes(await db.list_athletes(gym["id"]), gym["role"], gym["group_ids"])
+        text = service.build_reminder_text(athletes, today, lang, gym=gym["name"])
+        if text is not None:
+            await message.answer(text, parse_mode="HTML", reply_markup=app_keyboard(lang=lang))
+            sent = True
     if not sent:
         await message.answer(tr(lang, "Все оплаты в порядке."), reply_markup=app_keyboard(lang=lang))
-    else:
-        await message.answer(tr(lang, "✅ Напоминание разослано: {n} чел.", n=sent))
-    user = message.from_user
-    who = " ".join(x for x in (user.first_name, user.last_name) if x) or str(user.id)
-    one_group = next(iter(group_ids)) if member["role"] == "trainer" and len(group_ids) == 1 else None
-    await db.add_audit(gym["id"], user.id, who, "Разослано напоминание о должниках вне расписания", one_group)
 
 
 def visible_athletes(athletes, role: str, group_ids) -> list:
@@ -504,15 +495,13 @@ def _claim_key(kind: str, group_id: int | None) -> str:
     return kind if group_id is None else f"{kind}_group{group_id}"
 
 
-async def send_gym_reminder(gym, today, group_ids: set | None = None) -> int:
-    """Список должников сотрудникам. group_ids — только эти группы (None в наборе — без группы).
-    Возвращает, скольким сотрудникам сообщение дошло."""
+async def send_gym_reminder(gym, today, group_ids: set | None = None) -> None:
+    """Список должников сотрудникам. group_ids — только эти группы (None в наборе — без группы)."""
     athletes = await db.list_athletes(gym["id"])
     if group_ids is not None:
         athletes = [a for a in athletes if a["group_id"] in group_ids]
     staff = [m for m in await db.list_staff(gym["id"]) if m["status"] == "active"]
     langs = await db.langs(m["user_id"] for m in staff)
-    delivered = 0
     for member in staff:
         lang = langs.get(member["user_id"], "ru")
         # Каждому — свой список: тренеру только его группы
@@ -523,11 +512,9 @@ async def send_gym_reminder(gym, today, group_ids: set | None = None) -> int:
             continue
         try:
             await bot.send_message(member["user_id"], text, parse_mode="HTML", reply_markup=app_keyboard(lang=lang))
-            delivered += 1
         except TelegramAPIError as e:
             # Например, сотрудник заблокировал бота — остальным всё равно отправляем
             log.warning("Не удалось отправить напоминание %s: %s", member["user_id"], e)
-    return delivered
 
 
 async def send_client_reminders(gym, today, group_ids: set | None = None) -> None:
@@ -788,7 +775,7 @@ async def setup_bot_ui() -> None:
     commands = [
         ("start", "Открыть приложение"),
         ("remind", "Кто должен оплатить"),
-        ("remindall", "Разослать напоминание сейчас"),
+        ("remindall", "Напоминание о должниках сейчас (себе)"),
         ("help", "Помощь и техподдержка"),
         ("lang", "Язык: русский / кыргызча"),
         ("stop", "Отключить напоминания об оплате"),
