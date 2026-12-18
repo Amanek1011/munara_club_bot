@@ -1,0 +1,62 @@
+<!doctype html><meta charset="utf-8"><title>brand</title>
+<body style="background:#888;margin:0"><div id="log">loading</div><div id="prev"></div>
+<script src="https://cdn.jsdelivr.net/npm/opentype.js@1.3.4/dist/opentype.min.js"></script>
+<script>
+const NAVY="#13235B", GREEN="#2BD576", WHITE="#FFFFFF";
+const U="https://cdn.jsdelivr.net/fontsource/fonts/unbounded@latest/";
+const load=u=>new Promise((ok,no)=>opentype.load(u,(e,f)=>e?no(e):ok(f)));
+let F={};
+function run(str,fonts,size,x,y){let d="",cx=x;for(const ch of str){let f=fonts.find(f=>f.charToGlyph(ch).index>0)||fonts[0];const g=f.charToGlyph(ch);d+=g.getPath(cx,y,size).toPathData(2);cx+=g.advanceWidth*size/f.unitsPerEm;}return{d,w:cx-x};}
+function width(str,fonts,size){return run(str,fonts,size,0,0).w}
+function xh(f){return f.tables.os2.sxHeight/f.unitsPerEm}
+// логотип: «munara» + зелёная плашка «control». mode: 'h' в строку, 'v' столбиком. Возвращает {svg, w, h} с началом в (0,0)
+function logo(S,mode,wordColor){
+  const B=[F.b7,F.c7], M=[F.b5,F.c5];
+  const ww=width("munara",B,S), xH=xh(F.b7)*S;
+  const ps=S*0.42, pw=width("control",M,ps), padX=ps*0.8, ph=ps*1.75, pW=pw+2*padX;
+  const pxH=xh(F.b5)*ps;
+  let out="",W,H;
+  if(mode==="h"){
+    const gap=S*0.2; W=ww+gap+pW; H=Math.max(xH,ph);
+    const base=H/2+xH/2;
+    out+=`<path fill="${wordColor}" d="${run("munara",B,S,0,base).d}"/>`;
+    const px=ww+gap, py=H/2-ph/2;
+    out+=`<rect x="${px.toFixed(2)}" y="${py.toFixed(2)}" width="${pW.toFixed(2)}" height="${ph.toFixed(2)}" rx="${(ph/2).toFixed(2)}" fill="${GREEN}"/>`;
+    out+=`<path fill="${NAVY}" d="${run("control",M,ps,px+padX,H/2+pxH/2).d}"/>`;
+  }else{
+    const gap=S*0.3; W=Math.max(ww,pW); H=xH+gap+ph;
+    out+=`<path fill="${wordColor}" d="${run("munara",B,S,(W-ww)/2,xH).d}"/>`;
+    const px=(W-pW)/2, py=xH+gap;
+    out+=`<rect x="${px.toFixed(2)}" y="${py.toFixed(2)}" width="${pW.toFixed(2)}" height="${ph.toFixed(2)}" rx="${(ph/2).toFixed(2)}" fill="${GREEN}"/>`;
+    out+=`<path fill="${NAVY}" d="${run("control",M,ps,px+padX,py+ph/2+pxH/2).d}"/>`;
+  }
+  return{svg:out,w:W,h:H};
+}
+function svgDoc(w,h,body,bg,rx=0){return `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">`+(bg?`<rect width="${w}" height="${h}" rx="${rx}" fill="${bg}"/>`:"")+body+`</svg>`}
+function place(l,cx,cy,scale=1){return `<g transform="translate(${(cx-l.w*scale/2).toFixed(2)} ${(cy-l.h*scale/2).toFixed(2)}) scale(${scale})">${l.svg}</g>`}
+async function png(svg,w,h){const img=new Image();img.src="data:image/svg+xml;charset=utf-8,"+encodeURIComponent(svg);await img.decode();const c=document.createElement("canvas");c.width=w;c.height=h;c.getContext("2d").drawImage(img,0,0,w,h);return c.toDataURL("image/png")}
+async function save(name,data){const r=await fetch("/save?name="+name,{method:"POST",body:data});if(!r.ok)throw name}
+async function asset(name,svg,w,h,pngW,pngH){await save(name+".svg",svg);await save(name+".png",await png(svg,pngW||w,pngH||h));const d=document.createElement("div");d.innerHTML=svg;d.firstChild.setAttribute("width",Math.min(w,400));d.firstChild.removeAttribute("height");document.getElementById("prev").append(d)}
+async function main(){
+  F.b7=await load(U+"latin-700-normal.woff");F.c7=await load(U+"cyrillic-700-normal.woff");
+  F.b5=await load(U+"latin-500-normal.woff");F.c5=await load(U+"cyrillic-500-normal.woff");
+  // 1-2. горизонтальный логотип без фона: белый (для тёмного фона) и тёмно-синий (для светлого)
+  for(const [n,c] of [["logo-white",WHITE],["logo-navy",NAVY]]){const l=logo(200,"h",c);const p=20;const w=Math.ceil(l.w+2*p),h=Math.ceil(l.h+2*p);
+    await asset(n,svgDoc(w,h,place(l,w/2,h/2)),w,h,w*2,h*2)}
+  // 3. горизонтальный на тёмно-синей плашке
+  {const l=logo(200,"h",WHITE);const w=Math.ceil(l.w+240),h=Math.ceil(l.h+200);await asset("logo-on-navy",svgDoc(w,h,place(l,w/2,h/2),NAVY,60),w,h,w*2,h*2)}
+  // 4. аватар Instagram / Telegram (обрезается кругом — логотип в центре с запасом)
+  for(const [n,s] of [["avatar-1080",1080],["bot-avatar-640",640],["app-icon-512",512]]){const l=logo(100,"v",WHITE);const k=s*0.62/l.w;
+    await asset(n,svgDoc(s,s,place(l,s/2,s/2,k),NAVY),s,s)}
+  // 5. сторис 1080×1920
+  {const w=1080,h=1920,l=logo(100,"v",WHITE),k=w*0.6/l.w;const t1=run("Учёт оплат для спортзалов",[F.c5,F.b5],44,0,0),t2=run("Кто оплатил · кто должен · напоминания",[F.c5,F.b5],30,0,0);
+    const body=place(l,w/2,h/2-120,k)+`<path fill="${WHITE}" d="${run("Учёт оплат для спортзалов",[F.c5,F.b5],44,(w-t1.w)/2,h/2+170).d}"/>`+`<path fill="${GREEN}" d="${run("Кто оплатил · кто должен · напоминания",[F.c5,F.b5],30,(w-t2.w)/2,h/2+235).d}"/>`;
+    await asset("story-1080x1920",svgDoc(w,h,body,NAVY),w,h)}
+  // 6. обложка для ссылок / постов 1200×630
+  {const w=1200,h=630,l=logo(130,"h",WHITE),k=Math.min(1,w*0.7/l.w);const t=run("Учёт оплат для спортзалов",[F.c5,F.b5],40,0,0);
+    const body=place(l,w/2,h/2-50,k)+`<path fill="${WHITE}" fill-opacity="0.85" d="${run("Учёт оплат для спортзалов",[F.c5,F.b5],40,(w-t.w)/2,h/2+110).d}"/>`;
+    await asset("cover-1200x630",svgDoc(w,h,body,NAVY),w,h)}
+  document.getElementById("log").textContent="done";
+}
+main().catch(e=>{document.getElementById("log").textContent="ERR "+e});
+</script>
