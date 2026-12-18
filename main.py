@@ -188,8 +188,7 @@ async def help_cmd(message: Message) -> None:
     parts = [tr(lang, "Учёт оплат спортсменов: кто оплатил, у кого заканчивается абонемент, заморозки и "
                       "напоминания должникам.")]
     parts.append("\n".join(f"• {tr(lang, text)}" for text in ROLE_ABOUT.values()))
-    parts.append(tr(lang, "Команды: /start — приложение, /remind — должники, /remindall — напоминание о должниках "
-                          "себе сейчас, /lang — язык, /stop — отключить напоминания об оплате."))
+    parts.append(tr(lang, "Команды: /start — приложение, /remindall — должники прямо сейчас, /lang — язык, /stop — отключить напоминания об оплате."))
     if support := support_text(lang):
         parts.append(support)
     await message.answer("\n\n".join(parts), reply_markup=app_keyboard(lang=lang), disable_web_page_preview=True)
@@ -253,18 +252,6 @@ async def start(message: Message) -> None:
             + support_text(lang).replace("<", "&lt;") + "\n\n" + tr(lang, "Язык / Тил: /lang"),
             parse_mode="HTML", disable_web_page_preview=True,
         )
-
-
-@router.message(Command("remind"))
-async def remind_now(message: Message) -> None:
-    lang = await user_lang(message.from_user)
-    member = await db.get_membership(message.from_user.id, developer=message.from_user.id in config.admin_ids)
-    if member is None or member["blocked"]:
-        await message.answer(tr(lang, "Вы пока не работаете ни в одном зале: /start"))
-        return
-    athletes = visible_athletes(await db.list_athletes(member["id"]), member["role"], member["group_ids"])
-    text = service.build_reminder_text(athletes, service.today(), lang, gym=member["name"])
-    await message.answer(text or tr(lang, "Все оплаты в порядке."), parse_mode="HTML", reply_markup=app_keyboard(lang=lang))
 
 
 @router.message(Command("remindall"))
@@ -774,8 +761,7 @@ async def keep_alive_loop() -> None:
 async def setup_bot_ui() -> None:
     commands = [
         ("start", "Открыть приложение"),
-        ("remind", "Кто должен оплатить"),
-        ("remindall", "Напоминание о должниках сейчас (себе)"),
+        ("remindall", "Кто должен оплатить — прямо сейчас"),
         ("help", "Помощь и техподдержка"),
         ("lang", "Язык: русский / кыргызча"),
         ("stop", "Отключить напоминания об оплате"),
