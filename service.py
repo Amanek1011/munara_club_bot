@@ -359,25 +359,32 @@ NO_GROUP = "Без группы"
 REMINDER_MAX_CHARS = 3800  # лимит сообщения Telegram — 4096
 
 
-def build_reminder_text(athletes, on: date, lang: str = "ru") -> str | None:
-    """Текст напоминания для сотрудников или None, если всё оплачено.
+def build_reminder_text(athletes, on: date, lang: str = "ru", gym: str | None = None) -> str | None:
+    """Текст напоминания для сотрудников (HTML для Telegram) или None, если всё оплачено.
 
-    По группам: под названием группы — спортсмены, у каждого в скобках дни
-    (сколько просрочено или сколько осталось). Сначала самые большие долги."""
+    Короткие строки, чтобы на телефоне каждая помещалась в одну строку:
+        🔔 Зал · 18.12
+        🔴 24 должника · 🟡 2 скоро
+
+        Группа          (жирным)
+        🔴 Фамилия Имя — 77 дн
+        🟡 Фамилия Имя — ещё 2 дн
+    В группе сначала самые большие долги."""
+    from html import escape
     from i18n import tr
     groups: dict[str, list[tuple[int, int, str]]] = {}
     counts = {"overdue": 0, "soon": 0, "none": 0}
     for a in athletes:
         # Замороженные (code 'frozen') в напоминание не попадают
         st = athlete_status(a, on)
+        name = escape(a["full_name"])
         if st.code == "overdue":
-            line = (0, st.days_left, f"🔴 {a['full_name']} ({tr(lang, 'долг {days}', days=_days(-st.days_left, lang))})")
+            line = (0, st.days_left, f"🔴 {name} — {tr(lang, '{n} дн', n=-st.days_left)}")
         elif st.code == "soon":
-            left = (tr(lang, "сегодня последний день") if st.days_left == 0
-                    else tr(lang, "осталось {days}", days=_days(st.days_left, lang)))
-            line = (1, st.days_left, f"🟡 {a['full_name']} ({left})")
+            left = tr(lang, "сегодня") if st.days_left == 0 else tr(lang, "ещё {n} дн", n=st.days_left)
+            line = (1, st.days_left, f"🟡 {name} — {left}")
         elif st.code == "none":
-            line = (2, 0, f"⚪ {a['full_name']} ({tr(lang, 'ни одной оплаты')})")
+            line = (2, 0, f"⚪ {name} — {tr(lang, 'нет оплат')}")
         else:
             continue
         counts[st.code] += 1
@@ -388,20 +395,21 @@ def build_reminder_text(athletes, on: date, lang: str = "ru") -> str | None:
 
     summary = []
     if counts["overdue"]:
-        summary.append(tr(lang, "🔴 должников: {n}", n=counts["overdue"]))
+        summary.append(tr(lang, "🔴 {n} должн.", n=counts["overdue"]))
     if counts["soon"]:
-        summary.append(tr(lang, "🟡 скоро платить: {n}", n=counts["soon"]))
+        summary.append(tr(lang, "🟡 {n} скоро", n=counts["soon"]))
     if counts["none"]:
-        summary.append(tr(lang, "⚪ без оплат: {n}", n=counts["none"]))
-    text = tr(lang, "🔔 Проверка оплат на {date}", date=fmt_date(on)) + "\n" + ", ".join(summary)
+        summary.append(tr(lang, "⚪ {n} без оплат", n=counts["none"]))
+    title = f"<b>{escape(gym)}</b> · " if gym else tr(lang, "Оплаты") + " · "
+    text = f"🔔 {title}{on.strftime('%d.%m')}\n" + " · ".join(summary)
 
     # Группы по алфавиту, «Без группы» — в конце
     order = sorted(groups, key=lambda g: (g == NO_GROUP, g.lower()))
     left_out = 0
     for name in order:
         lines = [line for _, _, line in sorted(groups[name])]
-        title = tr(lang, NO_GROUP) if name == NO_GROUP else name
-        block = f"\n\n{title}:\n" + "\n".join(f"   {line}" for line in lines)
+        group_title = tr(lang, NO_GROUP) if name == NO_GROUP else escape(name)
+        block = f"\n\n<b>{group_title}</b>\n" + "\n".join(lines)
         if left_out or len(text) + len(block) > REMINDER_MAX_CHARS:
             left_out += len(lines)
             continue

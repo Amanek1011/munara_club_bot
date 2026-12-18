@@ -263,8 +263,8 @@ async def remind_now(message: Message) -> None:
         await message.answer(tr(lang, "Вы пока не работаете ни в одном зале: /start"))
         return
     athletes = visible_athletes(await db.list_athletes(member["id"]), member["role"], member["group_ids"])
-    text = service.build_reminder_text(athletes, service.today(), lang)
-    await message.answer(text or tr(lang, "Все оплаты в порядке."), reply_markup=app_keyboard(lang=lang))
+    text = service.build_reminder_text(athletes, service.today(), lang, gym=member["name"])
+    await message.answer(text or tr(lang, "Все оплаты в порядке."), parse_mode="HTML", reply_markup=app_keyboard(lang=lang))
 
 
 def visible_athletes(athletes, role: str, group_ids) -> list:
@@ -477,12 +477,13 @@ async def send_gym_reminder(gym, today, group_ids: set | None = None) -> None:
     for member in staff:
         lang = langs.get(member["user_id"], "ru")
         # Каждому — свой список: тренеру только его группы
-        text = service.build_reminder_text(visible_athletes(athletes, member["role"], member["group_ids"]), today, lang)
+        # Название зала — в первой строке: человек может работать в нескольких залах
+        text = service.build_reminder_text(visible_athletes(athletes, member["role"], member["group_ids"]), today, lang,
+                                           gym=gym["name"])
         if text is None:
             continue
-        text = tr(lang, "Зал «{name}»", name=gym["name"]) + f"\n\n{text}"  # человек может работать в нескольких залах
         try:
-            await bot.send_message(member["user_id"], text, reply_markup=app_keyboard(lang=lang))
+            await bot.send_message(member["user_id"], text, parse_mode="HTML", reply_markup=app_keyboard(lang=lang))
         except TelegramAPIError as e:
             # Например, сотрудник заблокировал бота — остальным всё равно отправляем
             log.warning("Не удалось отправить напоминание %s: %s", member["user_id"], e)
